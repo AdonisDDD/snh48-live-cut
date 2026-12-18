@@ -1,0 +1,25 @@
+id,zh,ja,hex,css,aliases
+01,红色,レッド,#FF0000,red,红|正红|大红
+02,酒红色,エンジレッド,#B22222,firebrick,酒红|深红|枣红|胭脂红|えんじ|えんじ色
+03,玫红色,ローズ,#FF1493,deeppink,玫红|玫瑰红|玫粉|玫瑰粉|深粉|浓粉|rose
+04,蓝色,ブルー,#0000FF,blue,蓝|正蓝|纯蓝
+05,浅蓝色,ライトブルー,#87CEFA,lightskyblue,浅蓝|淡蓝|天蓝|天空蓝|light blue|水色
+06,冰蓝色,アイスブルー,#E0FFFF,lightcyan,冰蓝|冰晶蓝|ice blue
+07,水蓝色,アクアブルー,#00FFFF,aqua,水蓝|水色蓝|湖蓝|青蓝|aqua blue|cyan
+08,黄色,イエロー,#FFFF00,yellow,黄|正黄|纯黄
+09,浅黄色,ライトイエロー,#FFFFE0,lightyellow,浅黄|淡黄|奶黄|鹅黄
+10,橙色,オレンジ,#FFA500,orange,橙|橘|橘色|橙黄
+11,橙红色,パッションオレンジ,#FF4500,orangered,橘红|橙红|热情橙|passion orange
+12,山吹色,ヤマブキオレンジ,#FFD700,gold,山吹|金黄|金橙|金色|金|yamabuki orange
+13,绿色,グリーン,#00FF00,lime,绿|正绿|亮绿|green
+14,黄绿色,イエローグリーン,#9ACD32,yellowgreen,黄绿|草绿|柠檬绿
+15,浅绿色,ライトグリーン,#90EE90,lightgreen,浅绿|淡绿|嫩绿
+16,薄荷绿,ペパーミントグリーン,#7FFFD4,aquamarine,薄荷|薄荷青|薄荷绿|mint green|peppermint green
+17,翡翠绿,エメラルドグリーン,#00FA9A,mediumspringgreen,翡翠|祖母绿|宝石绿|emerald green
+18,粉色,ピンク,#FF69B4,hotpink,粉|粉红|热粉|hot pink|pink
+19,蜜桃色,ピーチ,#FFDAB9,peachpuff,蜜桃|蜜桃粉|桃粉|桃色|peach
+20,樱花粉,サクラピンク,#FFB6C1,lightpink,樱花|樱粉|浅粉|淡粉|櫻花粉|桜色|sakura pink
+21,紫罗兰色,バイオレット,#8A2BE2,blueviolet,紫罗兰|蓝紫|堇紫|violet
+22,紫色,パープル,#800080,purple,紫|正紫
+23,薰衣草紫,ラベンダーパープル,#E6E6FA,lavender,薰衣草|熏衣草紫|浅紫|淡紫|香芋紫|lavender purple
+24,白色,ホワイト,#FFFFFF,white,白|纯白|雪白

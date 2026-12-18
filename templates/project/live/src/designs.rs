@@ -1,0 +1,116 @@
+//! 按成员和节目类型管理可复用的创意。只保存名称与构思，不保存单条时间轴。
+use super::*;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+pub fn open(root: &Path) -> Result<Connection> {
+    fs::create_dir_all(root.join("data"))?;
+    let db = Connection::open(root.join("data/designs.sqlite3"))?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS member_designs(
+            member_id INTEGER NOT NULL CHECK(member_id>0),
+            kind TEXT NOT NULL CHECK(kind IN ('live','radio')),
+            name TEXT NOT NULL CHECK(length(trim(name))>0),
+            idea TEXT NOT NULL CHECK(length(trim(idea))>0),
+            is_default INTEGER NOT NULL CHECK(is_default IN (0,1)),
+            PRIMARY KEY(member_id,kind,name)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS one_default_design
+            ON member_designs(member_id,kind) WHERE is_default=1;",
+    )?;
+    Ok(db)
+}
+
+// 第一次从已有项目的风格说明建档。以后重新初始化不会覆盖创意或切换默认项。
+pub fn seed(db: &Connection, uid: i64, kind: &str, name: &str, idea: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO member_designs(member_id,kind,name,idea,is_default)
+         SELECT ?1,?2,?3,?4,1 WHERE NOT EXISTS
+         (SELECT 1 FROM member_designs WHERE member_id=?1 AND kind=?2)",
+        params![uid, kind, name, idea],
+    )?;
+    Ok(())
+}
+
+fn save(db: &Connection, uid: i64, kind: &str, name: &str, idea: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty() && !idea.is_empty(),
+        "创意名称和说明不能为空"
+    );
+    db.execute(
+        "INSERT INTO member_designs(member_id,kind,name,idea,is_default)
+         VALUES (?1,?2,?3,?4,NOT EXISTS (
+            SELECT 1 FROM member_designs WHERE member_id=?1 AND kind=?2))
+         ON CONFLICT(member_id,kind,name) DO UPDATE SET idea=excluded.idea",
+        params![uid, kind, name, idea],
+    )?;
+    Ok(())
+}
+
+fn select(db: &mut Connection, uid: i64, kind: &str, name: &str) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "UPDATE member_designs SET is_default=0 WHERE member_id=? AND kind=? AND is_default=1",
+        params![uid, kind],
+    )?;
+    let changed = tx.execute(
+        "UPDATE member_designs SET is_default=1 WHERE member_id=? AND kind=? AND name=?",
+        params![uid, kind, name],
+    )?;
+    ensure!(changed == 1, "该成员在当前类型下没有这项创意，已保留原选择");
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn active(db: &Connection, uid: i64, kind: &str) -> Result<Option<Value>> {
+    Ok(db
+        .query_row(
+            "SELECT name,idea FROM member_designs WHERE member_id=? AND kind=? AND is_default=1",
+            params![uid, kind],
+            |r| Ok(json!({"name":r.get::<_,String>(0)?, "idea":r.get::<_,String>(1)?})),
+        )
+        .optional()?)
+}
+
+fn list(db: &Connection, uid: i64) -> Result<Vec<Value>> {
+    let mut query = db.prepare(
+        "SELECT kind,name,idea,is_default FROM member_designs
+         WHERE member_id=? ORDER BY kind,is_default DESC,name",
+    )?;
+    let rows = query.query_map([uid], |r| {
+        Ok(
+            json!({"kind":r.get::<_,String>(0)?, "name":r.get::<_,String>(1)?,
+            "idea":r.get::<_,String>(2)?, "default":r.get::<_,bool>(3)?}),
+        )
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn kind(value: &str) -> Result<&'static str> {
+    match value {
+        "live" | "直播" => Ok("live"),
+        "radio" | "电台" => Ok("radio"),
+        _ => bail!("创意类型请选择 live 或 radio"),
+    }
+}
+
+pub fn run(root: &Path, args: &[String]) -> Result<()> {
+    let m = profile::current(root)?;
+    let mut db = open(root)?;
+    match args {
+        [action] if action == "list" => {}
+        [action, ty, name, idea] if action == "save" => {
+            save(&db, m.id, kind(ty)?, name.trim(), idea.trim())?
+        }
+        [action, ty, name] if action == "use" => select(&mut db, m.id, kind(ty)?, name.trim())?,
+        _ => bail!(
+            "用法：design list | design save live或radio 名称 说明 | design use live或radio 名称"
+        ),
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(
+            &json!({"member_id":m.id.to_string(), "name":m.name, "designs":list(&db,m.id)?})
+        )?
+    );
+    Ok(())
+}

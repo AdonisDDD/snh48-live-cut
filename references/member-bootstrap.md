@@ -1,0 +1,79 @@
+# 成员名册的初始化与更新
+
+本页由 Codex 在用户指定的项目目录执行。技能目录只存放方法和模板，个人资料、名册和数据库都留在项目中。若用户只要求说明流程，直接解释即可。
+
+## 1. 先区分本地资料和新项目
+
+- 先检查目标项目的说明、命令、成员库和名册，不能假定有 IdolCut。已有可用名册就直接查人。IdolCut 缺库时用 `./idolcut members init` 从项目内置名册建库。已有库损坏、格式不同或身份不明时，先定位原因，保留原文件。
+- 没有成员库但有项目快照，优先离线导入。仅在缺少数据且需要取得名册时才走在线路径。禁止联网时，连 GitHub 和 Cargo 依赖下载也要跳过，沿用可用的本地资料。
+- 空目录里只有技能包时，Codex 自行完成下面的检查、构建、查人和核验。只有确认公开名册被 Cloudflare 拦截且本地没有可用名册时，才按第 4 节提示用户安装牙牙消息。无需用户复制应用缓存、提供直播平台登录信息、手填 ID 或自己编写工具。
+
+## 2. 没有名册时优先查牙牙的 GitHub 源码
+
+允许联网时，先在 [yk1z/yaya_msg](https://github.com/yk1z/yaya_msg) 默认分支搜索 `members.json`、`createSharedMemberDirectory` 和 `createDataSync`。核实当前数据源、请求方式、分组结构与校验规则。下列固定版本用于比对，文件改名则按符号搜索。此步只查阅源码，不运行仓库程序。
+
+- [成员数据服务](https://github.com/yk1z/yaya_msg/blob/f1b067e8149cda9d00b189f4bad3bfdb2cddae90/src/main/services/member-data-service.js#L6-L38) 指向公开成员 JSON，并将成功结果保存在本机。
+- [版本与数据同步](https://github.com/yk1z/yaya_msg/blob/f1b067e8149cda9d00b189f4bad3bfdb2cddae90/src/renderer/data-sync.js#L42-L73) 先读版本清单，随后取名册。有对应摘要时按原始字节核对版本。
+- [前端名册处理](https://github.com/yk1z/yaya_msg/blob/f1b067e8149cda9d00b189f4bad3bfdb2cddae90/src/renderer/bootstrap-shared.js#L137-L205) 支持数组或按 `roomId`、`members`、`retired` 分组的对象。应用缓存的外层时间戳与原始响应有区别。
+
+当前模板仅向 [公开版本清单](https://data.gnz.hk/data-version.json) 和 [公开名册](https://data.gnz.hk/members.json) 发出无凭据 HTTPS GET。不会携带用户姓名、直播 Token、B 站 Cookie 或本地缓存。GitHub 只供核对方法。若上游发生变化，在目标项目内检查和调整模板后再验证，勿将未核实的地址作为可信来源。
+
+## 3. 在目标项目建库和查人
+
+通过[项目初始化](project.md)完成构建的目录可直接执行下表中的命令，也可用 `./idolcut members` 替代 `.tmp/member-build/debug/member-bootstrap`。下方复制步骤仅供独立建库时使用。优先复用已有的同等命令。项目缺少建库能力时，使用技能内的 [Rust 模板](../templates/member-bootstrap/Cargo.toml)。准备 Rust、Cargo 和本机 C 编译工具。在线取数还需要 curl。把 `SKILL_DIR` 设为本技能的绝对路径，在目标项目根目录执行。目标目录存在时先检查，不能覆盖现有代码。
+
+```sh
+mkdir -p tools .tmp
+if [ ! -e tools/member-bootstrap ]; then
+    cp -R "$SKILL_DIR/templates/member-bootstrap" tools/member-bootstrap
+    cp "$SKILL_DIR/LICENSE" tools/member-bootstrap/LICENSE
+fi
+cargo build --locked --offline --manifest-path tools/member-bootstrap/Cargo.toml --target-dir .tmp/member-build
+```
+
+缺少构建依赖且允许联网时可去掉 `--offline` 取得锁定依赖。按下表选择初始化命令。在线路径用于本地无资料且已核实上游时。只展示与用户请求相关的结果。
+
+| 已确认的来源 | 命令 |
+| --- | --- |
+| 项目已有 `live/resources/members.json` | `.tmp/member-build/debug/member-bootstrap init` |
+| 可信的完整名册文件 | `.tmp/member-build/debug/member-bootstrap init --from 名册路径` |
+| 没有本地资料，允许在线获取 | `.tmp/member-build/debug/member-bootstrap init --online` |
+| 用户按第 4 节确认已加载，或主动选择本机缓存 | `.tmp/member-build/debug/member-bootstrap init --yaya-cache` |
+
+- 程序仅为项目创建 `data/members.sqlite3`，不会把原始响应写入技能。`init` 遇到已有非空库直接复用，不覆盖、不联网。主动更新用下方的 `refresh`。支持原始名册或带 `updatedAt` 和 `data` 的项目快照。原始名册以导入时间记录，不能据此声称上游的更新时间。
+- 检查记录总数和有 ID 的条数，用 `.tmp/member-build/debug/member-bootstrap find 姓名` 查目标成员。只保留 ID、姓名、团体、队伍与在团状态。若同名请用户消歧，缺稳定 ID 时不要猜测。应援色由用户提供，单独保存。
+- 这是名册初始化和查询工具。仅要求初始化时到此结束。若用独立工具建库，完整项目就绪后再执行 `./idolcut db init` 补齐其余数据库。完整切片任务按[项目准备指南](project.md)使用随包工具。若需要清单和下载且项目缺少实现，由 Codex 按[接入指南](replay.md)直接查牙牙源码并补齐。
+
+## 更新名册
+
+随包项目由 Codex 在工作目录执行以下命令。已有可用库只需按姓名和应援色增加成员，不重复建库。仅查无此人时自动补查一次。先看有没有更新的可信快照，允许联网时按第 2 节核实名册来源。重名、缺少稳定 ID、数据库损坏分别处理，禁止靠刷新猜身份。
+
+| 情况 | 项目命令 |
+| --- | --- |
+| 查本地，缺人时从新快照补查 | `./idolcut members find 姓名 --from 完整名册.json` |
+| 已允许联网，缺人时更新一次再查 | `./idolcut members find 姓名 --online` |
+| 用户主动要求更新项目名册 | `./idolcut members refresh --from 完整名册.json` 或获准后用 `./idolcut members refresh --online` |
+| 用户主动指定使用已加载的牙牙缓存 | `./idolcut members refresh --yaya-cache` |
+
+- 不带来源的 `find` 只查本地。命中后不访问任何外部来源。`refresh` 不带来源时只读项目的离线快照。已有库更新受阻则保留原库，不因缺一个成员要求用户安装牙牙消息。更新后仍无结果就说明无法确认，不扩大任务范围。
+- 提交前校验格式、ID、时间和已有 ID 覆盖情况。旧快照、重复 ID、缺少旧 ID 或写入异常均停止，事务回滚。原始名册没有上游时间时记录导入时间。刷新只更新成员库，配色、创意、已处理场次和复核进度保持不变。按成员 ID 核实 `./idolcut profile`，新成员用 `./idolcut member 姓名 '#RRGGBB'` 绑定。
+- 旧版用户项目若没有上述命令，先由 Codex 补齐随包 `tools/member-bootstrap` 并重新构建。已有独立 IdolCut 实现的项目按自己的帮助使用 `members import` 等现成命令，不覆盖本机回放实现。
+
+## 4. 只有 Skill 且 Cloudflare 拦截公开名册
+
+当目标项目没有可用成员库或离线快照，且成员 JSON 请求出现明确的 Cloudflare 拦截页、验证页或用户已确认被其拦截时，主动给出安装指引和下载链接。
+
+> Cloudflare 拦截了公开成员名册。请从[牙牙消息发布页](https://github.com/yk1z/yaya_msg/releases/latest)选择适合你系统的安装包，安装并打开。已安装的话直接打开即可。等成员列表显示后回复“已加载”，我会从本机缓存里只提取成员名册，在当前项目建库。无需发来任何文件或登录信息。
+
+首次配置时把上述提示并入同一条配置消息，用户可以在普通设置回复中一并说明“已加载”。等待期间继续不依赖名册的准备。
+
+1. 给出这次引导后保留原任务的成员、日期和进度，等待用户确认列表可见。不要代替用户安装。若用户已明确选择导入且列表已加载，直接继续。仅安装完成不代表名册可用。
+2. 在能访问该客户端缓存的本机项目根目录运行 `.tmp/member-build/debug/member-bootstrap init --yaya-cache`。Windows 使用对应的 `.exe`。按[牙牙的存储路径规则](https://github.com/yk1z/yaya_msg/blob/main/src/common/storage-paths.js#L51-L63)自动定位本机运行缓存，跳过名册以外的条目。不得打印、复制、上传整份缓存或将其放入技能包。此命令不联网。
+3. 回读条数并执行 `.tmp/member-build/debug/member-bootstrap find 姓名`。核实身份后恢复原任务，后续直接使用项目数据库，不再要求打开客户端。“已加载”仅表示继续初始化，不授权投稿。
+4. 客户端也可能无法取得名册。若缓存尚未写入，先核实列表是否显示，加载完成后再读一次。若客户端仍被拦截、当前环境无法读取本机缓存或用户不愿安装，改用可信完整名册 JSON 或稍后重试。不要反复催促安装。
+
+## 5. 其他异常
+
+出现 HTTP 403、验证页面、无效 JSON、摘要不一致或异常数据时，不将它写入数据库，不绕过访问限制，不把失败当成没有该成员或没有直播。若仅版本清单不可用而公开名册正常，模板会明确提示缺少摘要核验，仍校验名册结构。摘要仅用于上游名册完整性，直播查重仍使用成员 ID 与直播 ID。
+
+单独的 HTTP 403、超时、某位成员查不到、数据校验失败或仅版本清单不可用，都不足以判断成员名册被 Cloudflare 拦截。此时按实际原因排查，优先复用可信完整快照，继续不依赖成员身份的准备工作。
