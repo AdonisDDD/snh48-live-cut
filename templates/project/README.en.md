@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English** · [Disclaimer](#disclaimer)
 
-This workspace was created by snh48-live-cut. Normally you only tell Codex the member and the date range. Codex runs the commands below from this directory as needed. The tools require a POSIX shell, Rust with 2024 edition and let-chain support, Cargo, a C compiler and Python 3. Online setup also uses curl.
+This workspace was created by snh48-live-cut. Normally you only tell Codex the member and the date range. Codex runs the commands below from this directory as needed. The tools require a POSIX shell, Rust 1.100.1, Cargo, tar and a C compiler. Online setup also uses curl.
 
 > [!IMPORTANT]
 > The Skill does not provide recordings, playback links or a built-in client for authenticating with a streaming service, listing replays or downloading them. In a fresh template, `list` and `download` report that replay access is unconfigured. Codex checks for existing tools first, then builds and tests missing functionality here with your permission. Local editing needs no online replay integration. Local exports need no Bilibili sign-in.
@@ -15,18 +15,25 @@ Thanks also to [yaya_msg](https://github.com/yk1z/yaya_msg) for the inspiration.
 
 ## First-time setup
 
-> **For the agent** — Check Git ignore rules before writing local data. For existing projects use the Skill’s `init_project.py --protect-git` and flag tracked private files. After installation, run `./idolcut setup`, provide a clickable link to [首次配置.command](首次配置.command) and request all missing inputs together. Save and recheck the answers. Respect deferrals, reuse prior settings and never ask for credentials or QR codes in chat.
+Check local readiness with `./idolcut setup`. Open `Setup.command` locally. Use `--token-only` for replay credentials or `--bili-only` for Bilibili. Choose y to sign in once or m for multiple accounts. To add an account or renew a specific UID, use `./BilibiliLogin.command`. A failed or mismatched scan preserves the previous login. Keep credentials out of chat and version control. Setup alone never retrieves or publishes recordings.
 
-1. Run `./首次配置.command` in your own terminal. Enter your livestream token at the hidden prompt. Enter `y` for Bilibili sign-in, choose the QR option and confirm in the mobile app. Press Enter to defer a step. The script preserves existing nonempty files. Use `--token-only` or `--bili-only` for one step.
-2. Reply with member names and fan colors, whether the video is original or a repost, the source for a repost, and the applicable AI declaration. Codex resolves the member, saves settings and checks them offline. You can defer undecided settings. There is no need to choose a visual template or create a collection in advance. Review each clip before publication.
+- `./idolcut db init` sets up the local databases. The template ships without a roster. Use `./idolcut members init --from ROSTER.json` or the authorized `--online` option after checking the source. Reuse existing records. Use `./idolcut members find NAME --online` for a single refresh on a miss or `./idolcut members refresh --from ROSTER.json` for a new trusted snapshot.
+- `./idolcut members find NAME` reports identity, ID and the primary color if set. If a legacy color is outside the palette, both the roster and profile ask you to pick again. Canceling preserves the old record. Use `./idolcut member NAME_OR_ID` and click the primary and optional secondary colors on the local 24-color palette. Typed input is disabled. Switch with `./idolcut use MEMBER_ID`, change colors with `./idolcut color` and inspect the ordered selection, account and preferences with `./idolcut profile`.
+- Run `./idolcut account list`. Import a previous single login with `./idolcut account import-legacy`, keeping the original. Use `./idolcut account bind MEMBER_ID UID` to bind or change one account per member. Members can share an account. Editing is available before binding. Posting requires a binding. Use `account unbind MEMBER_ID` to detach the member in this project only. The shared login stays available. Use `./idolcut account check UID` for a live check.
+- Removing a saved login affects every IdolCut project under this local user account. Check other projects first. Open `BilibiliLogin.command` locally, choose `d`, enter the UID and confirm it. The tool checks bindings and pending posts in the current project only. Existing records and posts are kept. Sign in again to use this account.
+- Keep the Skill installed. The workspace links to shared sources via `.tools/snh48-live-cut`. Rendering uses Rust, resvg, FFmpeg, ffprobe, H.264 and AAC support and a local Chinese font. Set `IDOLCUT_FONT` to a font file if needed. No browser is required. The palette uses GPUI and GPUI Kit. Native sherpa-onnx runs SenseVoice. Long-lived tools and models stay in `.tools/`. Temporary files use `.tmp/`.
 
-## Setup and checks for Codex
+## Update the project
 
-- Run `./idolcut --help` for available commands. Use `./idolcut members init` with the source selected in the Skill’s roster guide. Reuse an existing roster or import a local snapshot, the public roster or a user-selected local Yaya cache. After verifying the source and obtaining network permission, `./idolcut members find NAME --online` refreshes the roster once only if the name is missing. To use a trusted full snapshot, run `./idolcut members refresh --from roster.json`. Select the member with `./idolcut member NAME '#RRGGBB'` and check `./idolcut profile`. Store optional settings by member ID in `Config/member.json`.
-- For online replays, follow `references/replay.md` in the Skill to implement missing commands in this project. Store the user’s own token locally in `Config/livetoken.config`, accessible only to the owner. For an identified local recording, use a file in `Source/` and run `./idolcut register LIVE_ID FILENAME 视频 START_TIME`. Replace `视频` with `电台` for audio-only shows. Use a verified ID and an RFC 3339 start time with a time zone. Keep the user’s originals.
-- For editing, use `.tmp/venv/bin/python3` or set `IDOLCUT_PYTHON` to the absolute path of an interpreter with NumPy, sherpa-onnx and Pillow. Install FFmpeg with libx264 and AAC, plus ffprobe. Set `IDOLCUT_FONT` to a Chinese font if needed. Keep the model at `.tmp/model.int8.onnx` and vocabulary at `.tmp/tokens.txt`.
-- Run `./idolcut db init` offline to initialize fan colors, saved designs and recording progress. A valid roster also enables member database initialization. Repeat runs preserve existing records.
-- Run `./idolcut setup` to inspect local files, the selected member, fan color and submission defaults. Use `python3 -B submit.py --check-config` for publishing settings only. Check only relevant prerequisites for partial tasks. File checks cannot establish whether a login is still valid.
+After updating the Skill, Codex runs `sh "$SKILL_DIR/scripts/install" --build` here with `SKILL_DIR` pointing to the updated installation. The installer updates unchanged templates. Codex merges conflicting local edits, rebuilds and checks `./idolcut queue`. Accounts, recordings, databases, member designs and replay code stay in place. Use `--files-only` for file setup alone.
+
+## Command results
+
+Use `./idolcut --version` for the local build identifier. Use `./idolcut account list --json` for account bindings. `./idolcut check-live [MEMBER] [--date YYYY-MM-DD]` returns unknown if the adapter is missing or a page is incomplete. Recordings require audio, and video recordings also need a video stream other than cover art. Append `--json` to the supported workflow commands to get one object with `status` and `next`. Treat identifiers as strings. `setup --json` checks local capabilities. `status MEMBER --live-id LIVE_ID --json` distinguishes edited, skipped and unknown. A missing file never changes a completed edit. `member MEMBER` reuses a saved palette. `color MEMBER` changes only that member.
+
+Use `register LIVE_ID FILENAME` for a known recording. Supply the type and timestamp for a new recording. Only use `--replace` with full metadata after checking changed content. `analyze LIVE_ID` reuses verified transcripts or checkpoints. Resume with `render --next LIVE_ID`. Keep the revision field when editing a copy of the plan. `plan show LIVE_ID --json` identifies lines. `cut LIVE_ID revise VERSION --line 3 --text "New text" --json` renders a replacement for fresh review.
+
+For explicit approval of the current sealed version, `cut LIVE_ID publish VERSION --advance --json` advances only after verification. Never retry an uncertain submission. Use the original account for reconciliation. Reopening completed work requires an explicit user decision and `job LIVE_ID reset --confirmed "reason"`. Preview cleanup first and pass its returned `preview_id` unchanged.
 
 ## Edit one clip at a time
 
@@ -36,9 +43,14 @@ Use `./idolcut queue` to resume and `./idolcut analyze LIVE_ID` for a timestampe
 {"member_id":"7","live_id":"123","clips":[{"title":"短标题","parts":[[12,18],[22,26]],"cover_at":13.5,"lines":[[12,15,"第一句"],[22,24,"第二句"]]},{"title":"另一条","parts":[[32,36]],"lines":[[32,35,"第三句"]]}]}
 ```
 
-Both IDs are decimal strings. Cut points, subtitles and the video cover frame use seconds from the original recording. Keep the performer on the left in video clips. Use the selected audio for radio waveforms.
+Keep both IDs as decimal strings. Use original seconds for edits, captions and cover frames. Each clip needs at least one `[start, end]` pair in `parts`. Start at or after zero and allow at least 0.05 seconds per segment. Saving or revising a plan reports the affected clip and segment and keeps the previous plan if a cut is invalid. The renderer checks end times against the actual source duration.
 
-Run `./idolcut job LIVE_ID review` after analysis, then `./idolcut render --next plan.json` for one clip. Check the version with `./idolcut cut LIVE_ID show`. Preview with `python3 -B submit.py CLIP_DIR --recording Source/FILENAME --kind 直播`, using `电台` for radio. Run `./idolcut cut LIVE_ID publish VERSION` only if publishing is in scope and the user has approved this exact version.
+Video follows the source frame rate, using the average for variable-rate material. Radio runs at 20 fps. Landscape footage fits a 1920 × 900 area above captions. Portrait footage uses 608 × 1080 on the left. Override `art.video_rect` with even values `[x,y,width,height]` and adapt captions and artwork to fit.
+
+1. For existing media in `Source` use `./idolcut register LIVE_ID FILENAME 视频_OR_电台 RFC3339_TIME` with either `视频` or `电台`. After listing sessions, run `./idolcut batch begin LIVE_ID…` before downloads and transcription. Use `./idolcut batch list` to resume.
+2. Mark analysis with `./idolcut job LIVE_ID review` or `job LIVE_ID skip` for a session with no usable material. Use `./idolcut plan save` to read the initial plan from standard input or run `./idolcut render --next plan.json` to render one clip. `./idolcut plan show LIVE_ID` returns the managed plan path, each `clip_id`, order and status. Edit a new copy.
+3. Verify the version with `./idolcut cut LIVE_ID show`. Each `01-Short title/` contains only `视频.mp4` and `封面.jpg`. The folder supplies the topic. The publishing tool adds date and name. Use `./idolcut export --local-only plan.json` only on explicit request outside active reviews. It records an independent local export without publishing or completing the session.
+4. Return the current version with `cut LIVE_ID revise VERSION`, then `render --next`. For explicitly requested additions, deletions, merges or reordering, keep the completed prefix and existing IDs. Omit IDs on new clips. Use `./idolcut plan amend revised.json --confirmed` to update the order and count. When the user abandons the whole session or all remaining unstarted clips, run `./idolcut job LIVE_ID skip`. Resolve any in-progress version first. The command preserves processed clips and receipts, marks sessions with submissions as done and the rest as skipped, and leaves files for batch cleanup. Use `cut LIVE_ID skip VERSION` only to abandon that version.
 
 ## Member designs
 
@@ -50,31 +62,28 @@ The `data/designs.sqlite3` database stores reusable ideas. Check `./idolcut prof
 - Run `./idolcut design use radio 'NAME'` to change the default when requested. For one clip, set `clip.art.creative_name` to a registered design without changing the default.
 - During rendering, `meta["creative"]` contains only the name and description of the current default or `null`. Never load scripts or paths from the database. If the default implementation is unavailable, the renderer warns and uses the member’s base design. A missing explicitly selected design stops rendering until it is implemented.
 
-Register local drawing functions in `render.py` under `PAINTERS`, keyed by member ID string, `live` or `radio`, and design name. A two-part key can supply the member’s base renderer for that type. Preserve other members’ renderers. The function `paint(meta, clip, *, frame, total, text, peaks, photo)` returns a 1920 × 1080 Pillow image. An unregistered member can use the built-in layout.
+In `Designs/scenes.rs`, register a local scene in `design` by `c.meta["member_id"]`, `c.video.is_none()` for radio and design name. Return `Some(Scene)` or leave the built-in layout with `None`. Customize `Scene::basic(c)` or supply a full scene. Preserve the other members’ designs.
 
-- `meta["design"]` holds preferences for the current member and type. `meta["color"]["main"]` holds the fan color. The clip may contain one-off `art` data. Do not run code from configuration or plans.
-- With `frame=None`, draw the cover using `text` as its short title. For livestreams, `photo` is the source frame selected by `cover_at`.
-- For video frames, `frame` starts at zero, `total` is the frame count and `text` contains the current subtitle. Reserve the leftmost 608 pixels for portrait footage, which is composited during encoding. For radio, `peaks` contains the selected audio’s waveform. The drawing function controls the scene, subtitles and waveform style.
+- `c.cover` identifies the cover. Use `c.meta["design"]`, `c.accent` and `c.clip["art"]` for preferences, color and clip-specific details. Set `art.headline` for a custom cover line. Livestreams use the `cover_at` frame in the `c.video` rectangle.
+- `Scene.background` is an SVG fragment for a 1920 × 1080 canvas. Images resolve relative to the project’s `Designs/` directory. Call `escape` on dynamic text. Set a text area in `Scene.caption`. An optional fourth subtitle field highlights a phrase. Radio scenes use peaks from the selected audio in `Scene.wave`.
+- `Scene.animate` can generate an SVG layer from the canvas, frame, part and source time in seconds. Frame and part indices start at zero. Use `c.total`, `c.fps` and `c.peaks` for timing and expressions. Register implementations in local source only.
 
 ## Publishing and collections
 
-Use [biliup v1.3.8](https://github.com/biliup/biliup/releases/tag/v1.3.8) for account and collection management. Verify copyright, source and AI disclosure in `biliup.json`. Incomplete sample settings block submission. The web uploader source is in `uploader/`. If needed, run `sh uploader/build.sh --offline`. Omit `--offline` only with permission to fetch missing Rust dependencies. No additional biliup source checkout is required.
+Only public submissions are supported. Existing `only_self: false` settings still work. A private setting in the project or a previous review blocks submission and stays intact. Local editing and export remain available. Switching to public requires an explicit request and a fresh review.
 
-For an expired login on macOS, run `./B站登录.command` locally. On other POSIX systems, run the project’s `.tools/biliup --user-cookie "$HOME/.config/IdolCut/cookies.json" login` from a private account directory using the absolute CLI path. Use mode 700 for the directory and 600 for the credential file. Remove the generated QR code afterward.
-
-Run these commands only for authorized publishing or collection tasks.
-
-```sh
-.tools/biliup --user-cookie "$HOME/.config/IdolCut/cookies.json" list --max-pages 1
-.tools/biliup --user-cookie "$HOME/.config/IdolCut/cookies.json" season list
-.tools/biliup --user-cookie "$HOME/.config/IdolCut/cookies.json" season sections COLLECTION_ID
-```
-
-Confirm the post, account and target section, and check for duplicates before using `.tools/biliup --user-cookie "$HOME/.config/IdolCut/cookies.json" season add SECTION_ID --vid BVID`. Read back the section to verify. If no collection exists, follow the Skill’s standalone posting and one-time reminder rules. Check the category with `python3 check_zone.py BVID`. Reconcile uncertain submissions before retrying. Record `./idolcut cut LIVE_ID verified BVID` only after verification. Clean up verified batch files only. Preserve databases, original recordings, shared tools and models.
+- Astra 6.3 is recommended. Verify story interpretation and artwork after a model change. Set copyright, repost source and declaration in `biliup.json`. Entertainment is fixed at `tid=137` and `human_type2=1002`. Always include the `AI剪辑` tag. Separately declare AI-generated content (1) or no label required (-1). Check settings with `./idolcut submit --check-config` and preview with `./idolcut submit FOLDER --recording Source/FILENAME --kind 直播`, using `电台` for radio. Build a missing uploader with `sh uploader/build.sh --offline`. Fetch missing dependencies only when authorized.
+- Check `./idolcut season list` and `./idolcut season sections SEASON_ID`. A confirmed missing collection allows standalone posting under the Skill rules. Resolve failed lookups before posting. Authorized backfilling uses `./idolcut season add BVID SEASON_ID/SECTION_ID` with the original UID, duplicate checks and readback.
+- Before handoff, run `./idolcut cut LIVE_ID seal VERSION standalone` or replace the last argument with `SEASON_ID/SECTION_ID`. Show the locked clip, cover, UID, full title, copyright, declaration and destination. Only after approval run `./idolcut cut LIVE_ID publish VERSION`. File, setting or UID changes require a fresh version and review.
+- After receipt, verify the post, category, declaration and required collection. Only then use `./idolcut cut LIVE_ID verified BVID`. Editing can continue during moderation. Public availability remains a separate check. Use `./idolcut posts` offline, `./idolcut audit pending` on the next relevant task or `./idolcut audit BVID` for an explicit query. Automatic checks share recent results for five minutes per UID without polling. History uses the original UID and declaration.
+- Check `./idolcut queue` for rejections and continue other clips. On request use `./idolcut rejected revise BVID`. If queued, repeat after the current job finishes. Revise only that clip, seal it and get fresh approval before posting it as a new submission. Use `./idolcut rejected abandon BVID` only on explicit instruction. Both actions preserve the original receipt.
+- After an interrupted render exits use `cut LIVE_ID recover VERSION`. For uncertain submissions reconcile via `account recent UID` before any retry. Use `cut LIVE_ID receipt BVID` for a confirmed submission. Add `--aid NUMBER` to bypass the latest 20 posts. The original account, BV, AV and full title must match before registration. Follow with `audit BVID`. Only after confirming that no post exists and the process exited use `cut LIVE_ID unsubmitted VERSION --confirmed-no-post`.
+- Run `./idolcut status MEMBER_ID` to check local records. `missing done` means the source is absent and the session has been edited. Cleanup retains records and receipts while removing eligible batch downloads, clips and exports. Missing files never trigger a fresh download for completed or skipped sessions.
+- Preview with `./idolcut cleanup BATCH` and apply after batch completion with `--apply --preview-id PREVIEW_ID`. Add `--offline` to use recorded results only. Use `./idolcut batch keep BATCH` to retain files and `batch release BATCH` to lift that hold. Remove only unchanged files created for this batch. Each cleanup pass rechecks recorded output folders. If a regular `.DS_Store` is the sole entry, cleanup removes it and the empty folder. Other files and user-created folders stay in place. Verified public clips can be cleared individually. Shared files wait for the whole session. Pending, unresolved rejected, uncertain or shared assets stay available. Preserve originals, databases, designs and tools.
 
 ## License
 
-The original code and templates supplied by snh48-live-cut are covered by the MIT license in `LICENSE.snh48-live-cut`. The original biliup notices are in `uploader/biliup-LICENSE`. These licenses cover the respective software and templates only. Your other files and media are outside their scope.
+The original code and templates supplied by snh48-live-cut are covered by the MIT license in `LICENSE.snh48-live-cut`. The original biliup notices are in `uploader/LICENSE`. These licenses cover the respective software and templates only. Your other files and media are outside their scope.
 
 ## Disclaimer
 

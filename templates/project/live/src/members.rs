@@ -2,15 +2,7 @@ use super::*;
 use rusqlite::{Connection, OpenFlags};
 
 pub fn run(args: &[String]) -> Result<()> {
-    let root = Path::new(ROOT);
-    let exe = root.join(".tmp/member-build/debug/member-bootstrap");
-    let status = Command::new(exe)
-        .args(args)
-        .current_dir(root)
-        .status()
-        .context("请用技能的 init_project.py --build 构建成员工具")?;
-    ensure!(status.success(), "成员工具未完成操作");
-    Ok(())
+    roster::run(Path::new(ROOT), args)
 }
 
 pub fn local(root: &Path) -> Result<Connection> {
@@ -23,4 +15,12 @@ pub fn local(root: &Path) -> Result<Connection> {
     let ok: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM members)", [], |r| r.get(0))?;
     ensure!(ok, "成员库为空，请核实名册来源");
     Ok(db)
+}
+
+pub fn readonly(root: &Path, key: &str) -> Result<profile::Member> {
+    let db = Connection::open_with_flags(
+        ledger::safe(root, "data/members.sqlite3")?,
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    profile::resolve_in(&db, key)
 }

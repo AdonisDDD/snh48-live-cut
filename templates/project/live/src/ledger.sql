@@ -1,0 +1,78 @@
+-- 业务主键始终为成员和场次。媒体摘要仅用于同一待审版本的完整性检查。
+CREATE TABLE IF NOT EXISTS member_accounts(
+ member_id INTEGER PRIMARY KEY, uid TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS batch_jobs(
+ batch TEXT NOT NULL, member_id INTEGER NOT NULL, live_id TEXT NOT NULL,
+ plan TEXT, revision INTEGER NOT NULL DEFAULT 0, keep INTEGER NOT NULL DEFAULT 0,
+ closed INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL,
+ PRIMARY KEY(batch,member_id,live_id));
+CREATE UNIQUE INDEX IF NOT EXISTS active_job ON batch_jobs(member_id,live_id) WHERE closed=0;
+CREATE TABLE IF NOT EXISTS candidates(
+ clip_id TEXT PRIMARY KEY, batch TEXT NOT NULL, member_id INTEGER NOT NULL, live_id TEXT NOT NULL,
+ position INTEGER, signature TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'waiting'
+ CHECK(state IN ('waiting','posted','skipped','removed')),
+ UNIQUE(batch,member_id,live_id,position));
+CREATE TABLE IF NOT EXISTS render_versions(
+ version TEXT PRIMARY KEY, clip_id TEXT NOT NULL REFERENCES candidates(clip_id), folder TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS review_seals(
+ version TEXT PRIMARY KEY REFERENCES render_versions(version), uid TEXT NOT NULL,
+ snapshot TEXT NOT NULL, sealed INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS posts(
+ version TEXT PRIMARY KEY REFERENCES review_seals(version), uid TEXT NOT NULL,
+ member_id INTEGER NOT NULL, live_id TEXT NOT NULL, clip_id TEXT NOT NULL UNIQUE,
+ bvid TEXT NOT NULL UNIQUE, aid TEXT, title TEXT NOT NULL, submitted INTEGER NOT NULL,
+ zone_ok INTEGER, statement_ok INTEGER, season_ok INTEGER, target TEXT,
+ state TEXT NOT NULL DEFAULT 'unknown', description TEXT, reason TEXT,
+ last_check INTEGER, error TEXT, public_ok INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS posts_owner ON posts(uid, member_id, live_id);
+-- 原稿和返修稿各自保留版本、账号、复核记录和回执。
+CREATE TABLE IF NOT EXISTS rejection_decisions(
+ version TEXT PRIMARY KEY REFERENCES posts(version),
+ action TEXT NOT NULL CHECK(action IN ('revise','abandon')),
+ replacement TEXT UNIQUE REFERENCES candidates(clip_id));
+CREATE TABLE IF NOT EXISTS local_exports(
+ member_id INTEGER NOT NULL, live_id TEXT NOT NULL, folder TEXT NOT NULL,
+ created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(member_id,live_id,folder));
+CREATE TABLE IF NOT EXISTS generated_files(
+ path TEXT NOT NULL, batch TEXT NOT NULL, member_id INTEGER NOT NULL, live_id TEXT NOT NULL,
+ version TEXT NOT NULL DEFAULT '', role TEXT NOT NULL, identity TEXT NOT NULL, cleaned INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(batch,member_id,live_id,path));
+CREATE TABLE IF NOT EXISTS dependencies(
+ batch TEXT NOT NULL, member_id INTEGER NOT NULL, live_id TEXT NOT NULL, path TEXT NOT NULL,
+ PRIMARY KEY(batch,member_id,live_id,path));
+CREATE TABLE IF NOT EXISTS account_queries(uid TEXT PRIMARY KEY, checked INTEGER NOT NULL);
+
+CREATE TABLE IF NOT EXISTS output_receipts(
+ version TEXT PRIMARY KEY REFERENCES render_versions(version), member_id INTEGER NOT NULL,
+ live_id TEXT NOT NULL, folder TEXT NOT NULL, evidence TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS binding_epochs(member_id INTEGER PRIMARY KEY, epoch INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS account_changed AFTER UPDATE OF uid ON member_accounts
+WHEN OLD.uid<>NEW.uid BEGIN
+ INSERT INTO binding_epochs VALUES(NEW.member_id,1) ON CONFLICT(member_id) DO UPDATE SET epoch=epoch+1;
+END;
+CREATE TRIGGER IF NOT EXISTS account_removed AFTER DELETE ON member_accounts BEGIN
+ INSERT INTO binding_epochs VALUES(OLD.member_id,1) ON CONFLICT(member_id) DO UPDATE SET epoch=epoch+1;
+END;
+CREATE TABLE IF NOT EXISTS submission_attempts(
+ attempt TEXT PRIMARY KEY,version TEXT NOT NULL UNIQUE REFERENCES review_seals(version),
+ uid TEXT NOT NULL,started INTEGER NOT NULL, result TEXT NOT NULL CHECK(result IN ('unknown','recorded','no_post')),
+ evidence TEXT, resolved INTEGER);
+CREATE TABLE IF NOT EXISTS deletion_intents(
+ batch TEXT NOT NULL,path TEXT NOT NULL,identity TEXT NOT NULL,staged TEXT NOT NULL UNIQUE,
+ digest TEXT NOT NULL,PRIMARY KEY(batch,path));
+CREATE TABLE IF NOT EXISTS redo_history(
+ member_id INTEGER NOT NULL,live_id TEXT NOT NULL,prior TEXT NOT NULL,edited_at TEXT,
+ reason TEXT NOT NULL,requested INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS uploader_permits(
+ attempt TEXT PRIMARY KEY REFERENCES submission_attempts(attempt), request_hash TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS query_coverage(uid TEXT NOT NULL,bvid TEXT NOT NULL,checked INTEGER NOT NULL,PRIMARY KEY(uid,bvid));
+CREATE TABLE IF NOT EXISTS season_reminders(uid TEXT NOT NULL,member_id INTEGER NOT NULL,batch TEXT NOT NULL,bvid TEXT NOT NULL,PRIMARY KEY(uid,member_id,batch));
+
+CREATE TABLE IF NOT EXISTS source_revisions(
+ member_id INTEGER NOT NULL,live_id TEXT NOT NULL,digest TEXT NOT NULL,stamp TEXT NOT NULL,
+ origin TEXT NOT NULL CHECK(origin IN ('manual','download','existing')),revision INTEGER NOT NULL,
+ PRIMARY KEY(member_id,live_id));
+CREATE TABLE IF NOT EXISTS transcripts(
+ member_id INTEGER NOT NULL,live_id TEXT NOT NULL,cache_key TEXT NOT NULL,path TEXT NOT NULL,
+ digest TEXT NOT NULL,segments INTEGER NOT NULL,complete INTEGER NOT NULL,
+ PRIMARY KEY(member_id,live_id,cache_key));

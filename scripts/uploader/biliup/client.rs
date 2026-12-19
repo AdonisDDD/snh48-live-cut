@@ -1,4 +1,4 @@
-// Adapted from biliup v1.3.8. Copyright (c) 2019 ForgQi. See uploader/biliup-LICENSE (MIT).
+// Adapted from biliup v1.3.8. Copyright (c) 2019 ForgQi. See uploader/LICENSE (MIT).
 use crate::{ReqwestClientBuilderExt, retry};
 use rand::Rng;
 use reqwest::header::HeaderMap;

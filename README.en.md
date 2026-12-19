@@ -31,18 +31,26 @@ Cloning or extracting the ZIP only copies files. Open a **separate working direc
 >
 > In the same turn, read [SKILL.md](SKILL.md) and the [setup guide](references/project.md#安装后配置). Do not wait for the first editing request. Check the working project’s Git ignore rules, prepare the authorized tools and databases, and run `./idolcut setup`. Distinguish missing replay integration, incomplete settings and failed checks. Respect requests to install files only or defer setup.
 >
-> Ask for all missing inputs in one message. Provide a clickable link to `首次配置.command` in the working directory and a [sample reply](#first-time-setup). Save the settings, rerun the checks and report what is ready or pending. Reuse existing settings. Never request tokens, cookies or QR codes in chat. Setup alone does not authorize listing real sessions, downloading recordings or posting videos.
+> Ask for all missing inputs in one message. Provide a clickable link to `Setup.command` in the working directory and a [sample reply](#first-time-setup). Save the settings, rerun the checks and report what is ready or pending. Reuse existing settings. Never request tokens, cookies or QR codes in chat. Setup alone does not authorize listing real sessions, downloading recordings or posting videos.
+
+## Update an existing project
+
+After updating the Skill, ask Codex to upgrade your project from its original workspace. Codex follows the [upgrade guide](references/project.md#升级已有项目) and runs `sh "$SKILL_DIR/scripts/install" --build`. The installer updates unchanged templates. Codex merges local edits, rebuilds the tools and checks the result. Accounts, recordings, databases, replay code and member designs stay in place. Downloading or extracting the Skill alone leaves the workspace unchanged.
+
+Upgrades retire recognized legacy submission tools and keep non-executable backups. Inspect any unrecognized legacy files before proceeding.
 
 ## First-time setup
 
-1. **Enter credentials on your own device.** Open the `首次配置.command` file Codex links to, or run `./首次配置.command` in the workspace. The terminal hides your livestream token as you type. Enter `y` to start Bilibili sign-in, choose QR login and confirm in the mobile app. Existing nonempty credential files are preserved. Press Enter to defer a step. Keep credentials and QR codes out of chat.
-2. **Send your preferences in one reply.** List one or more members by roster name and fan color. For publishing, specify original work or repost, the source for any repost, and the appropriate AI disclosure. You can decide later if unsure.
+1. **Enter credentials on your own device.** Open the `Setup.command` file Codex links to, or run `./Setup.command` in the workspace. The terminal hides your livestream token as you type. Enter `y` for one Bilibili account or `m` for several, choose QR login and confirm in the mobile app. Existing nonempty credential files are preserved. Press Enter to defer a step. Keep credentials and QR codes out of chat.
+2. **Send your preferences in one reply.** List members by roster name and assign a posting account to each. Click the primary and optional secondary colors in order on the local 24-color palette. Typed colors are disabled. For publishing, specify original work or repost, the source for any repost, and the appropriate AI disclosure. You can decide later if unsure.
 
-> Both local steps are complete. 示例甲 #336699 and 示例乙 blue. Original work, contains AI-generated content.
+> Both local steps are complete. 示例甲 and 示例乙 share the account I just signed into. Original work, contains AI-generated content.
 
-Codex looks up the member ID, group and team, and asks for clarification if names collide. To add another member later, give their name and color. If a name is missing, Codex can refresh the [roster](references/member-bootstrap.md) once with permission and try again. Roster access is independent of replay access. Installing Yaya is usually unnecessary. If no local roster is available and Cloudflare blocks the public roster, you can open Yaya, wait for the member list and reply “Loaded”, or supply a trusted full roster snapshot.
+Codex looks up the member ID, group and team, and asks for clarification if names collide. To add another member later, give their name and select their colors locally. Each member uses one account. Members may share an account. Editing can start before binding. If a name is missing, Codex can refresh the [roster](references/roster.md) once with permission and try again. Roster access is independent of replay access. Installing Yaya is usually unnecessary. If no local roster is available and Cloudflare blocks the public roster, you can open Yaya, wait for the member list and reply “Loaded”, or supply a trusted full roster snapshot.
 
 ## Try it
+
+Use `./idolcut --version` to inspect the installed build. `./idolcut setup --json` lists local gaps. `./idolcut queue --json` locates unfinished steps. The [workspace manual](templates/project/README.en.md#command-results) covers commands and recovery. `check-live` requires the project replay adapter. Without that adapter the answer is unknown.
 
 | Your request | What Codex does |
 | --- | --- |
@@ -52,19 +60,22 @@ Codex looks up the member ID, group and team, and asks for clarification if name
 | Resume my last batch. | Uses member and livestream IDs to recover progress, starting with any pending review or verification. |
 
 - **No results.** A successful, complete search with no video or audio replays and no local work to resume ends the task. Codex reports missing integration, expired credentials, failed searches and previously processed sessions separately.
-- **Review.** Say “Approve”, “Revise”, “Skip” or “Pause”. In the full workflow, approval authorizes posting the current version only. Codex verifies the post, the Entertainment category and the collection before editing the next clip. Approval in an edit-only task never triggers publication.
+- **Review.** Say “Approve”, “Revise”, “Skip” or “Pause”. In the full workflow, approval authorizes posting the current version only. Codex can continue editing during moderation after verifying the post, fixed Entertainment category, declaration and collection. The `AI剪辑` tag is independent of the declaration. Approval in an edit-only task never triggers publication.
 - **No collection yet.** By default the first approved clip goes out on its own. After verification, Codex asks you once to create a collection named with the member’s name followed by `直播切片`. Reply “Created” and Codex will check for missing posts from this batch and add them. If collection membership is mandatory, Codex asks how to proceed before publishing.
-- **Cleanup.** Once the batch is complete and verified, Codex removes the recordings it downloaded, temporary files and exports for this batch. Your originals, databases, saved member designs and shared tools stay in place. Ask to keep exports in advance if needed.
+- **Rejected submissions.** Codex reports the reason and continues with other clips. Choose whether to revise or abandon the rejected clip. A revision needs fresh approval before submission as a new post. The original receipt stays on file.
+- **Cleanup.** Keep processing records and posting receipts in the database. After a batch finishes, remove eligible downloads, finished clips and exports once public posts are verified. Completed sessions stay marked as edited even when local videos are gone. Keep originals, designs, shared tools and files needed for moderation, rejection review, revisions or other sessions. Checks run on demand without polling. Ask to keep exports in advance if needed.
+
+Each numbered short-title folder contains `视频.mp4` and `封面.jpg`. Files and submission details are locked before review. Changes require a new review. Astra 6.3 is recommended. Check story interpretation and visual design when switching models.
 
 ## Requirements and data
 
-- **Environment.** Use a POSIX shell, Python 3, Rust with 2024 edition and let-chain support, Cargo and a C compiler. Online setup uses curl. Editing requires FFmpeg, ffprobe, Chinese fonts, a transcription model and Python media dependencies. See the [setup guide](references/project.md) and [workspace manual](templates/project/README.en.md). The agent guides and terminal prompts are in Chinese.
+- **Environment.** Use a POSIX shell, Rust 1.100.1, tar, Cargo and a C compiler. Online setup uses curl. The [native Rust renderer](scripts/render/mod.rs) uses resvg, FFmpeg, ffprobe and a local Chinese font. No browser is required. Transcription uses a local SenseVoice model and native sherpa-onnx. Only the color picker needs GPUI and GPUI Kit. See the [setup guide](references/project.md) and the [workspace manual](templates/project/README.en.md).
 - **Bilibili submission code is included.** The first build may fetch general Rust dependencies. Sign-in and collection management use a separate biliup CLI. The installer recognizes Apple Silicon macOS and x86_64 or ARM64 Linux. Offline testing was performed on macOS. Installation, sign-in and previews do not authorize publication.
 - **Local data.** Keep personal files in the working project and your local account directory. The Skill ships without a member roster, personal settings, credentials, databases, recordings or models. Setup preserves existing `.gitignore` rules and adds missing ones. If Git already tracks sensitive files, review them before entering credentials. Setup leaves the index and commit history intact.
 
 ## License
 
-The original code, documentation and templates in snh48-live-cut are available under the [MIT License](LICENSE). `Copyright (c) 2026 AdonisDDD`. The bundled biliup code retains its [original copyright notice and MIT license](scripts/uploader/biliup-LICENSE). Keep the applicable copyright and permission notices when redistributing the code.
+The original code, documentation and templates in snh48-live-cut are available under the [MIT License](LICENSE). `Copyright (c) 2026 AdonisDDD`. The bundled biliup code retains its [original copyright notice and MIT license](scripts/uploader/LICENSE). Keep the applicable copyright and permission notices when redistributing the code.
 
 ## Disclaimer
 
@@ -77,6 +88,6 @@ IdolCut is an independent project. Mentioning a platform, group or member does n
 
 ## Special thanks
 
-Thank you to the authors, maintainers and contributors of **[biliup](https://github.com/biliup/biliup)**. IdolCut’s custom uploader uses its cover upload, chunked video transfer and web submission code. Its CLI also handles sign-in and collections. See the [source and modifications](scripts/uploader/ORIGIN.md) and [original MIT license](scripts/uploader/biliup-LICENSE). That license covers the bundled biliup code.
+Thank you to the authors, maintainers and contributors of **[biliup](https://github.com/biliup/biliup)**. IdolCut’s custom uploader uses its cover upload, chunked video transfer and web submission code. Its CLI also handles sign-in and collections. See the [source and modifications](scripts/uploader/ORIGIN.md) and [original MIT license](scripts/uploader/LICENSE). That license covers the bundled biliup code.
 
 Thanks also to [yaya_msg](https://github.com/yk1z/yaya_msg) for the inspiration.

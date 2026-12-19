@@ -1,4 +1,4 @@
-// Adapted from biliup v1.3.8. Copyright (c) 2019 ForgQi. See uploader/biliup-LICENSE (MIT).
+// Adapted from biliup v1.3.8. Copyright (c) 2019 ForgQi. See uploader/LICENSE (MIT).
 use crate::client::StatefulClient;
 use crate::error::{Kind, Result};
 use crate::uploader::bilibili::BiliBili;

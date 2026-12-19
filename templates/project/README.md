@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README.en.md) · [免责声明](#免责声明)
 
-由 snh48-live-cut 在用户项目生成。日常直接告诉 Codex 成员与日期。下列操作由 Codex 按需执行。运行环境需要 POSIX shell、支持 Rust 2024 和 let chains 的工具链、Cargo、C 编译器和 Python 3。联网准备还需 curl。所有命令从本目录执行。
+由 snh48-live-cut 在用户项目生成。日常直接告诉 Codex 成员与日期。下列操作由 Codex 按需执行。运行环境需要 POSIX shell、Rust 1.100.1、Cargo、tar 和 C 编译器。联网准备还需 curl。所有命令从本目录执行。
 
 > [!IMPORTANT]
 > Skill 不直接提供直播或电台回放文件、播放链接、直播平台的清单查询、鉴权或下载实现。新模板的 `list` 和 `download` 只提示尚未接入。Codex 会优先复用本项目已有工具，缺少时按授权在这里补齐并测试。只剪本地原片可跳过在线回放配置。只做本地导出也可跳过 B 站登录。
@@ -15,29 +15,47 @@
 
 ## 安装后的首次配置
 
-> **给 Agent 的提醒**　安装时先完成 Git 忽略检查，已有项目用技能脚本 `init_project.py --protect-git`，已跟踪的本地资料需先核查。安装结束后立即运行 `./idolcut setup`，按下方两步把缺项一次告知用户，并提供本目录中 [首次配置.command](首次配置.command) 的可点击链接。用户回复后保存并复查设置。已配置的项目不再询问，用户要求暂缓时保留进度。请勿在聊天中索要凭据或二维码。
+用 `./idolcut setup` 做本地检查。按需在本机运行 `./Setup.command`，`--token-only` 和 `--bili-only` 分别补回放凭据与 B 站登录。输入 y 扫码登录一个账号，m 可连续添加。`./BilibiliLogin.command` 可新增或指定 UID 重新登录，失败或扫错不覆盖原账号。禁止把凭据发到聊天或提交到仓库。仅配置时不查实际场次、不下载原片、不投稿。
 
-Codex 准备好工作目录后，会合并提示所有待填项。请在自己的终端运行 `./首次配置.command`，依次隐藏输入直播 Token 并按提示扫码登录 B 站。已有非空文件自动跳过，直接回车可暂缓。只补一项可加 `--token-only` 或 `--bili-only`。凭据只留在本机，不要发到对话里。
+- `./idolcut db init` 补齐数据库。空模板没有内置名册。按技能的名册指南使用 `./idolcut members init --from 完整名册.json`，或在授权和核实来源后用 `--online`。已有非空库直接复用。仅缺人时用 `./idolcut members find 姓名 --online` 补查一次，更新本地快照用 `./idolcut members refresh --from 完整名册.json`。
+- `./idolcut members find 姓名` 显示身份、ID 和主色。没有配色记录时显示“未设置”。旧主色不在色卡内时，查询和配置均提示“需重新点选应援色”。取消时保留旧记录。确认身份后用 `./idolcut member 姓名或ID`，只能在本机 24 色色卡点选，先主色后辅色，禁止手填。`./idolcut use 成员ID` 切换，`./idolcut color` 重新点选，`./idolcut profile` 回读颜色顺序、账号和偏好。
+- `./idolcut account list` 核对 UID，旧单账号可用 `./idolcut account import-legacy` 保留原文件并导入。用 `./idolcut account bind 成员ID UID` 指定或改绑，每人一个账号，允许多人共用。`account unbind 成员ID` 只解除当前项目中该成员的绑定，保留共享登录。未绑定可剪辑，不能投稿。实际验证登录使用 `./idolcut account check UID`。
+- 共享登录由本机当前用户的所有 IdolCut 项目共用。删除会影响这些项目。先核对其他项目是否仍需要该账号。仅在本机打开 `BilibiliLogin.command`，选择 `d`，输入并确认目标 UID。工具仅检查当前项目的绑定和未结稿件。删除后保留成员记录和稿件，使用该账号前需重新登录。
+- 保持技能安装目录可用。项目通过 `.tools/snh48-live-cut` 引用通用源码。Rust 和 resvg 负责绘图，编码需要 FFmpeg、ffprobe、中文字体及 H.264 和 AAC 支持。可用 `IDOLCUT_FONT` 指定字体文件，无需浏览器。点色用 GPUI 和 GPUI Kit，转录用原生 sherpa-onnx 和 SenseVoice。长期工具、环境和模型在 `.tools/`，任务和构建缓存放在 `.tmp/`。
 
-再一次回复成员姓名与应援色（可多位）、版权（自制或转载，转载附来源）、创作声明（含 AI 生成内容或无需标注）。Codex 会核对成员和配色、保存投稿设置并离线检查。通常无需准备合集或指定风格。配置后直接说成员和时间范围即可，每一条投稿前仍需复核。
+## 更新项目
 
-## Codex 准备与检查
+更新技能后，Codex 在本目录运行 `sh "$SKILL_DIR/scripts/install" --build`，其中 `SKILL_DIR` 指向新版技能。安装器更新未改动的通用文件。遇到冲突由 Codex 对照新版合并本地修改，再编译并核对 `./idolcut queue`。账号、素材、数据库、成员设计和回放实现保留。仅展开文件可用 `--files-only`。
 
-- `./idolcut --help` 查看可用命令。按技能的名册指南运行 `./idolcut members init`，可从本地快照、公开名册或用户选择的本机缓存初始化。已有成员库优先复用。获准联网且核实来源后可用 `./idolcut members find 姓名 --online`，仅查无此人时更新一次再查。已有可信新快照用 `./idolcut members refresh --from 完整名册.json`。按姓名查人，确认后 `./idolcut member 姓名 '#RRGGBB'`，用 `./idolcut profile` 回读。可选的专属偏好按成员 ID 写入项目 `Config/member.json`。
-- 若需联网回放，由 Codex 按技能的 `references/replay.md` 在本项目补齐清单与下载。用户在本机将自己的直播获取凭据写入 `Config/livetoken.config`，设为仅本人可读写，不粘贴到对话。仅用本地素材时，把已确定归属的文件放在 `Source/`，用 `./idolcut register 直播ID 文件名 视频或电台 带时区的开播时间` 登记。原有文件保留。
-- 完整配置时提前准备媒体工具。默认使用 `.tmp/venv/bin/python3`，也可将 `IDOLCUT_PYTHON` 设为含 NumPy、sherpa-onnx 和 Pillow 的 Python 绝对路径。FFmpeg 需支持 ffprobe、libx264 与 AAC。必要时将 `IDOLCUT_FONT` 设为中文字体路径。模型和词表位于 `.tmp/model.int8.onnx` 与 `.tmp/tokens.txt`。
-- `./idolcut db init` 离线补齐配色、创意、录播进度库。有真实名册时同时初始化成员库。重复执行保留原有记录。
-- `./idolcut setup` 检查本机文件、当前成员、颜色和默认投稿设置。可用 `python3 -B submit.py --check-config` 单独离线检查投稿配置。只做某一步时按需检查。该命令无法验证登录是否有效。
+## 单命令与自动化
+
+项目根目录运行 `./idolcut --version` 查看技能版本和本地构建摘要。查询绑定用 `./idolcut account list --json`。查回放用 `./idolcut check-live [成员] [--date YYYY-MM-DD]`，未接入或分页不完整返回未知。视频登记需要音轨和有效视频流，电台需要音轨。下表工作流命令末尾加 `--json` 获取一份结构化结果。使用 `status`、`next` 和退出码决定后续操作，按字符串传递成员、直播和稿件 ID。`setup --json` 汇总本地缺项，不验证远端登录。`queue --json` 返回任务、独立场次、原账号和未决回执，待制作状态没有可复用的版本号。
+
+| 操作 | 命令 |
+| --- | --- |
+| 单场已剪判定 | `./idolcut status 成员 --live-id 直播ID --json`。`edited=true` 即已剪，缺文件仍有效。跳过看 `skipped`，未登记时为 null |
+| 成员与配色 | `./idolcut member 成员 --json` 复用有效设置。重名改用 ID。`./idolcut color 成员 --json` 只改该成员，按顺序点选主色和辅色 |
+| 原片与转录 | `./idolcut register 直播ID 文件名` 从已有记录取类型和时间。首次登记需补这两项。内容变化核实后用完整参数加 `--replace`。`./idolcut analyze 直播ID --json` 自动复用已核验结果或断点 |
+| 方案与字幕 | `./idolcut render --next 直播ID --json` 续做。`./idolcut plan show 直播ID --json` 查看行号。`./idolcut cut 直播ID revise 版本号 --line 3 --text "新字幕" --json` 只改本条，重渲染后重新复核 |
+| 通过与核验 | 明确通过当前锁定版本后，`cut 直播ID publish 版本号` 可加 `--advance --json`，核验通过后推进当前条，下一条仍须单独批准。结果不明时按原账号对账 |
+| 批次与保留 | `cleanup 批次号 --json` 预览，核对后把 `preview_id` 传给执行命令。独立导出和手工原件不属于批次。明确要求重做且无开放任务时才用 `job 直播ID reset --confirmed "原因"` |
 
 ## 逐条制作
 
-用 `./idolcut queue` 恢复进度，`./idolcut analyze 直播ID` 生成带时间码的转录。结合音画核对，按技能要求自主选段。方案保存在本批临时目录，形如
+用 `./idolcut queue --json` 获取方案路径、候选与版本并恢复进度，`./idolcut analyze 直播ID` 生成带时间码的转录。结合音画核对，按技能要求自主选段。方案保存在本批临时目录，形如
 
 ```json
 {"member_id":"7","live_id":"123","clips":[{"title":"短标题","parts":[[12,18],[22,26]],"cover_at":13.5,"lines":[[12,15,"第一句"],[22,24,"第二句"]]},{"title":"另一条","parts":[[32,36]],"lines":[[32,35,"第三句"]]}]}
 ```
 
-两个 ID 均为十进制字符串。剪点、字幕和直播封面取帧均用原片秒数。直播保留左侧人物画面，电台波形取自所选音频。分析后 `./idolcut job 直播ID review`，用 `./idolcut render --next 方案.json` 仅做一条。用 `./idolcut cut 直播ID show` 核对版本，复核前预览 `python3 -B submit.py 成片包目录 --recording Source/文件名 --kind 直播或电台`。只在用户明确通过当前版本且任务包含发布时执行 `./idolcut cut 直播ID publish 版本号`。
+两个 ID 均为十进制字符串，剪点、字幕和封面取帧使用原片秒数。每条候选的 `parts` 至少有一段，每段用 `[起点, 终点]` 表示，起点不小于 0，时长至少 0.05 秒。保存或修订时如有错误，命令会指出条目和片段序号，保留原方案。渲染时再按原片实际时长核对终点。
+
+直播沿用有效原片帧率，变帧率按平均值转恒定帧率，电台 20 fps。横屏默认全宽 1920 × 900 内等比缩放，底部留字幕带。竖屏默认左侧 608 × 1080。`art.video_rect` 可指定画布内的偶数坐标和尺寸 `[x,y,宽,高]`，自定义画面和字幕须同步避让。
+
+1. 已有原片放入 `Source`，用 `./idolcut register 直播ID 文件名 视频或电台 带时区时间` 登记。已在清单中的场次先用 `./idolcut batch begin 直播ID…` 建批，再按需下载和转录。已建批用 `./idolcut batch list` 恢复。
+2. 整场分析后用 `./idolcut job 直播ID review`，无合适内容用 `job 直播ID skip`。用 `./idolcut plan save` 从标准输入保存首次方案，或直接用 `./idolcut render --next 方案.json` 生成一条。`./idolcut plan show 直播ID` 提供续剪副本路径、每条的 `clip_id`、顺序和状态。保留原副本，修改新文件。
+3. `./idolcut cut 直播ID show` 核对阶段与版本。每条目录形如 `01-短标题/`，只含 `视频.mp4` 与 `封面.jpg`。投稿标题从目录提取，自动加日期、姓名。仅在用户明确要求独立导出且没有进行中的逐条任务时使用 `./idolcut export --local-only 方案.json`，另记本地结果，不投稿或改变正式进度。
+4. 待审时用 `cut 直播ID revise 版本号` 退回同一条，再用 `render --next` 只改当前候选。用户明确要求增删、合并或重排时，保留已处理前缀，沿用保留项的 ID，新增项省略 ID，运行 `./idolcut plan amend 新方案.json --confirmed`。总数和顺序随修订统一更新。明确放弃整场或剩余未制作的候选时用 `./idolcut job 直播ID skip`。先处理已开始制作的当前版本。未投稿的场次记为已跳过，已有投稿的场次记为已完成。保留已处理条目和回执，文件仍按批次清理。明确放弃当前版本才执行 `cut 直播ID skip 版本号`。
 
 ## 成员创意
 
@@ -49,27 +67,28 @@ Codex 准备好工作目录后，会合并提示所有待填项。请在自己�
 - `./idolcut design use radio '创意名'` 将已保存的电台创意设为默认。仅在用户希望后续沿用时切换。单条用 `clip.art.creative_name` 指定已在源码注册的设计，不改变数据库默认项。
 - 编码时 `meta["creative"]` 只含对应成员和类型的默认创意名称与说明，缺项时为 `null`。不从数据库加载脚本和路径。未指定单条设计时优先使用已注册的默认创意，找不到时会提示并回退到该成员该类型的基础实现。明确指定的创意缺少实现时停止渲染并补齐。
 
-在项目 `render.py` 中按 `(成员ID字符串, "live" 或 "radio", 创意名)` 向 `PAINTERS` 注册本地绘制函数。原有二元键可作为该成员此类型的基础实现。保留其他成员的实现。函数 `paint(meta, clip, *, frame, total, text, peaks, photo)` 返回 1920 × 1080 的 Pillow 图像。可按创意完全重绘。未注册时使用基础画面。
+在项目 `Designs/scenes.rs` 的 `design` 函数中，按 `c.meta["member_id"]`、`c.video.is_none()`（电台）与创意名选择画面。返回 `Some(Scene)` 或用 `None` 交给基础画面。可从 `Scene::basic(c)` 开始修改。不要覆盖其他成员的创意。
 
-- `meta["design"]` 仅含当前成员和节目类型的偏好，`meta["color"]["main"]` 是应援色。`clip` 中可加仅用于本条的 `art` 数据。配置和方案不加载外部代码。
-- `frame=None` 绘制封面，`text` 为短标题。直播的 `photo` 为所选原片帧，`cover_at` 可指定取帧秒数。
-- 正片的 `frame` 从 0 开始，`total` 是成片总帧数，`text` 是已对齐剪点的当前字幕。竖屏直播为左侧 608 像素预留人物区，编码时叠加原片。电台的 `peaks` 是实际选段音频的波形数据。字幕、场景和波形的画法由绘制函数决定。
+- `c.cover` 区分封面和正片，`c.meta["design"]` 是成员偏好，`c.accent` 是主色，`c.clip["art"]` 为本条配置。封面默认用短标题，`art.headline` 可换行或调整封面文案。直播按 `cover_at` 取帧，保留 `c.video` 指定的人物区。
+- `Scene.background` 是 1920 × 1080 的 SVG 片段，图片相对项目 `Designs/` 引用。动态文本用 `escape` 转义。`Scene.caption` 设置文字区域。每句 `[起点,终点,正文]` 可加第四项高亮短语，按原声分段切换。电台 `Scene.wave` 使用所选音频的真实波形。
+- `Scene.animate` 可按画布、成片帧号、选段序号和原片秒数返回动态 SVG。帧号和选段序号从 0 开始。可用 `c.total`、`c.fps` 和 `c.peaks` 控制进度和表情。仅在项目源码里注册，不从方案或数据库加载脚本。
 
 ## 投稿与合集
 
-账号和合集工具使用 [biliup v1.3.8](https://github.com/biliup/biliup/releases/tag/v1.3.8)。需要真实投稿时核对 `biliup.json` 中的版权、来源和创作声明，示例中的版权和声明未填不能提交。网页投稿代码随项目保存在 `uploader/`。缺少专用上传器时先用 `sh uploader/build.sh --offline` 构建。只有缺通用依赖且获准联网才去掉 `--offline`，无需获取 biliup 源码。登录失效后 macOS 可在本机运行 `./B站登录.command` 扫码。其他 POSIX 系统在权限为 700 的本机账号目录中运行项目的 `.tools/biliup --user-cookie "$HOME/.config/IdolCut/cookies.json" login`，凭据权限为 600，退出后清理此次二维码。以下命令仅在需要投稿或管理合集且授权范围允许时执行。
+仅支持公开投稿。旧配置 `only_self: false` 可沿用。若配置或原复核记录为「仅自己可见」，会停止投稿并保留设置。仅剪辑和本地导出不受影响。用户明确要求改为公开后，须重新交付复核。
 
-```sh
-.tools/biliup --user-cookie "$HOME/.config/IdolCut/cookies.json" list --max-pages 1
-.tools/biliup --user-cookie "$HOME/.config/IdolCut/cookies.json" season list
-.tools/biliup --user-cookie "$HOME/.config/IdolCut/cookies.json" season sections 合集ID
-```
-
-确认目标小节和稿件且尚未加入后，在授权范围内执行 `.tools/biliup --user-cookie "$HOME/.config/IdolCut/cookies.json" season add 小节ID --vid BV号`，再回读验证。未找到合集时按技能首次单独投稿与提醒规则处理。用 `python3 check_zone.py BV号` 回查分区。发生不确定的提交结果时先对账。已核验才记 `./idolcut cut 直播ID verified BV号`。每条独立复核。仅清理本批已核实可清理的文件，保留数据库、用户原件、共享工具与模型。
+- 推荐 Astra 6.3，换模型需复核理解和画面质量。确认 `biliup.json` 的版权、转载来源与创作声明。娱乐区固定 `tid=137` 和 `human_type2=1002`，标签始终包含 `AI剪辑`，声明按实际选择含 AI 生成内容（1）或无需标注（-1）。`./idolcut submit --check-config` 只查默认配置。`./idolcut submit 成片包目录 --recording Source/文件名 --kind 直播` 可离线预览，电台改用 `电台`。缺少上传器时执行 `sh uploader/build.sh --offline`，仅在获准获取缺失依赖时去掉离线参数。
+- 通过 `./idolcut season list` 和 `./idolcut season sections 合集ID` 核对目标。确认无合集可按技能规则单独投稿，查询失败须先核实。授权补入历史稿件用 `./idolcut season add BV号 合集ID/小节ID`，按原 UID 查重和回读。
+- 交付前执行 `./idolcut cut 直播ID seal 版本号 standalone`，入合集时将最后一项换成 `合集ID/小节ID`。展示锁定的成片、封面、账号、完整标题、版权、声明和去向。仅通过当前版本后用 `./idolcut cut 直播ID publish 版本号`。文件、配置或 UID 变化须重新制作和复核。每个版本单独授权。
+- 回执写入后核查稿件、分区、声明和必要合集，全部匹配才可用 `./idolcut cut 直播ID verified BV号` 继续。平台审核中可续剪，尚未公开。`./idolcut posts` 离线查记录，`./idolcut audit pending` 下次相关任务合并回查，`./idolcut audit BV号` 按明确要求核查一条。自动查询按账号复用 5 分钟内结果，不轮询。历史回查始终使用投稿时的账号和声明。
+- 确认退稿后按 `./idolcut queue` 继续其他切片。用户要求返修用 `./idolcut rejected revise BV号`，已有任务时先登记，完成后再执行。按新方案只返修该条，重新锁定并交用户复核，通过后才能另投新稿。明确放弃用 `./idolcut rejected abandon BV号`。两种操作都保留原稿记录。
+- 渲染中断且进程已退出可 `cut 直播ID recover 版本号`。提交结果不明时禁止重投，先用 `account recent UID` 对账。确认已投用 `cut 直播ID receipt BV号`，已知 AV 号加 `--aid AV数字` 可跳过最近 20 条查询。原账号、BV、AV 和完整标题匹配才写入，再用 `audit BV号` 回查，确认没有产生稿件且提交进程已退出才用 `cut 直播ID unsubmitted 版本号 --confirmed-no-post`。已投只补核验。
+- 用 `./idolcut status 成员ID` 查本地处理记录。`missing done` 表示原片已不在本地、该场已剪。默认保留记录和回执，清理符合条件的批次下载、成片及导出物，不因缺文件重新下载已完成或跳过的场次。
+- `./idolcut cleanup 批次号` 预览，整批完成后加 `--apply --preview-id 预览标识` 按需回查并清理，`--offline` 仅使用已有结果。`./idolcut batch keep 批次号` 保留，明确解除后用 `batch release 批次号`。仅处理本批新建且身份未变的文件。收尾时重新检查本批登记的成片目录，若目录中只剩普通文件 `.DS_Store`，一并清除并删除空目录。其他文件和用户自建目录保留。已公开且核验通过的成片按条清理，原片与共享文件等本场全部满足条件再清。待审、待处理退稿、身份不明和其他批次依赖继续保留。用户原件、数据库、成员资源和工具始终保留。
 
 ## 许可证
 
-本工作目录中来自 snh48-live-cut 的原创代码和模板采用 MIT 许可证，见 `LICENSE.snh48-live-cut`。biliup 的原始版权和许可声明保存在 `uploader/biliup-LICENSE`。这些许可仅适用于对应的代码和模板，不涉及你的其他文件或媒体素材。
+本工作目录中来自 snh48-live-cut 的原创代码和模板采用 MIT 许可证，见 `LICENSE.snh48-live-cut`。biliup 的原始版权和许可声明保存在 `uploader/LICENSE`。这些许可仅适用于对应的代码和模板，不涉及你的其他文件或媒体素材。
 
 ## 免责声明
 

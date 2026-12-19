@@ -1,0 +1,152 @@
+{
+  "B站登录.command": [
+    "c8886a77f745a78e5e2cc4c8b5f2fefb180f342673242d7a6d9980d249066b92",
+    "f72e99a4e3c60a30929c8bb61515721df8bc6938664ca56f871ad3d534254c46"
+  ],
+  "LICENSE.snh48-live-cut": [
+    "e44b1b0a152f9617566ce4428e9b7d1bb019cdb13332c5f070ee000ada157e6c"
+  ],
+  "README.en.md": [
+    "712bda2db2ad4e2641109be91849139871bbacc7972555c08b0c5ac8c142a5e5",
+    "9a4037bc7fd5d408c99eec4ec7ce169533c30942d5a173a30e4324d463383a7b",
+    "a1b00e6bfed1c759930f14448b9920cf5b355a826ab6d76d56215c84d358f79e"
+  ],
+  "README.md": [
+    "1a5c027444ae413ff2ac1da5afed324e186f4c47e730d7bd49d714dfd5183d46",
+    "6b26c7979165e0584bddd50ea7f131ab6b516cea79f587b052cf7ff0404fc308",
+    "fde689559bfae1aaad7be3f558ae1cd6c7b9c62888602fcb43e4b824a242cb33"
+  ],
+  "analyze.py": [
+    "95c17ab1e2458b5632e07f0b14dc4a966acbabc9430038af957e9ef351c1f5ce"
+  ],
+  "check_zone.py": [
+    "7936f6b5f1fd6487e4fc512142df35ab01b06b3d69f1f188af9f0674cb8387c9",
+    "a7a0db0709a87730c06eb716185ea11f155f8d2b459a7050707e38454f81f6b4"
+  ],
+  "idolcut": [
+    "637794b5bfb36cb2d94cb372b95e18667126c944ae18fbdbf206b036b15d04c2",
+    "927e876bf2dc3463c397d4a531eb6700b549cc4550a5ff2dfc8387988c94df56"
+  ],
+  "live/Cargo.lock": [
+    "5ab61b6b6d39a5427515f2be9ff66e389ec920d1ebc2bed04495c04b0f17327b",
+    "ff9eea6cf3e73973ac0020438abd4484e4d8e6ab8022bf2c549d8712f57bd379"
+  ],
+  "live/Cargo.toml": [
+    "cb480bac1872031a1064de927102358cfc963906783b4bd27887bb2149193b5f",
+    "da6a482d9b87c3154f06442296ca24d606b5d67bba57fa0d523cf1e7f63bdf75"
+  ],
+  "live/src/cut.rs": [
+    "a4caf9784bc6d9a31ebc98d7df88fdde809b81ae8df59e86d09519d0a6378423"
+  ],
+  "live/src/designs.rs": [
+    "b87565410b057236bceb93b263597f7b96e7615635185b69ec8f9a124ee1a8c3"
+  ],
+  "live/src/main.rs": [
+    "369164c9ca59cb971f71605e65b4073a50268e24394e0c539f380ed2f4cd51d3",
+    "dbf2b576051e308f6a72d55daca8276a27a961f27f621f6d659b09679cc1975d"
+  ],
+  "live/src/media.rs": [
+    "0518e017e8dae57c7f673a8bbca713d3575e9da6b61aaf85f074be0dcdbad792"
+  ],
+  "live/src/members.rs": [
+    "12ee50c0001dcbb3457e9251f47a6435b9cc52070abb5f64c5b7eecd7cc0da4b",
+    "8da51efa7ba54644f9a1d5249329372f3e714ded92d3859403f01a94c9799953"
+  ],
+  "live/src/pipeline.rs": [
+    "d761bd39d3aa81d6035099cf13f872525d25cd2036b73425e857d8ab1a053633"
+  ],
+  "live/src/profile.rs": [
+    "10f3a40f30bc05873cbfed86a79ed6b59247f4da6777e34ff83c4fdd2d811473"
+  ],
+  "live/src/recordings.rs": [
+    "57092aaa1911274f54adfae9b78a1969e18adba48105afac75a381401e8c3074"
+  ],
+  "live/src/setup.rs": [
+    "3877059040c1db6aaf7d2e59cf0e7cb8d3e3a15928f2141a4bd55827fe412c02",
+    "8bb2888db8b118ba150ef3a212ced2e7000c819e3ac96db159fb7d78a2b9895a"
+  ],
+  "live/src/work.rs": [
+    "2aa2606e674750d2a5d995c79f2e8f1097b6d93ea4591b6ce1cf342171e78f17"
+  ],
+  "manage.py": [
+    "6eac0aaa87c2082101dc07d01ff46e6e7c9855caeb87371fa38e7763f933b0c4"
+  ],
+  "render.py": [
+    "971ed0932a2b168b868f11f99eec1483eacf1f7467aa4dfa093d90eecdd871ed"
+  ],
+  "submit.py": [
+    "5e0a4288f5edc1727f4c83c321c283370ca60f8117a12e80c39d6dcd0f4f9550",
+    "c0a136899a4cf9bdb14b72da2e8f661c8fcbf1e3aa3b8f517807428a405057ed"
+  ],
+  "tools/bilibili/bili_check_zone.py": [
+    "256b333c80d5a41ffdc29c966fc409108a51501b103c8f7887aa731c21801a5a"
+  ],
+  "tools/bilibili/bili_submit.py": [
+    "e9df1cb511b5a1d7dbed0cc21e8badbbd78e537f56f028e9dcc66ad6db3d8d44"
+  ],
+  "tools/member-bootstrap/Cargo.lock": [
+    "30c87e97309026523903e3a76dd36d7bedc1db9970f85151c1b965936126e367"
+  ],
+  "tools/member-bootstrap/Cargo.toml": [
+    "aef7d32c499d873fe8fcbbcb5cf12090f81444095964d378b4937395c89a959e"
+  ],
+  "tools/member-bootstrap/src/main.rs": [
+    "4e53bd0694328cbd12c15314b4866f1f099375b8d926fb0f98db59146c92518f",
+    "dffd7826440910d3f9792ed5b4e3d5a02803d402ff93700de48e5756aee23359"
+  ],
+  "tools/member-bootstrap/src/members.sql": [
+    "cbe985d2495d8a28fad982ab02dda41fb5108b3b409d1307eb192262950f675a"
+  ],
+  "tools/member-bootstrap/src/penlight.rs": [
+    "579f5bb40e026dbd6032bbbc40d2b2c3c46f72458a295ec51078460d78c8308b"
+  ],
+  "uploader/Cargo.lock": [
+    "158e026621a06d02ca926eb711352d88cf1c5e75c6613fefd8ac4637c89c693d"
+  ],
+  "uploader/Cargo.toml": [
+    "32ecb280efdc56539403ad24191876de6c5d31909fea71d763b1250bff548549"
+  ],
+  "uploader/ORIGIN.md": [
+    "63dd5223dfe8d5ac44af50fe0c8e6cb26358e6471991a7c6d314900b984ff06b",
+    "e115856b9643ef8ed3a598e327bb85529acc0b823bc6c0e213d13cb932345d1c"
+  ],
+  "uploader/biliup-LICENSE": [
+    "40f365412fd8dccd8042f98eb85a448fee7066817d8d768ccaac6dd216301c69"
+  ],
+  "uploader/biliup/client.rs": [
+    "48cb3610ea4c98b6a860205da07fb35f1e81d27b99e02c7004a40c5d6271c855"
+  ],
+  "uploader/biliup/error.rs": [
+    "aba0292c3068725f850aebc73cf09aef5ccad63ab96771937ead81743898f6e3"
+  ],
+  "uploader/biliup/lib.rs": [
+    "6871fc6098c6acc96b97345b8a9c0ae7d3e5079619b49f4bfbc914bba5f790fd"
+  ],
+  "uploader/biliup/uploader.rs": [
+    "89ffe9321c27532943616c8aca46fc2c796cbe5e003e374ce28b4c53aee795f6"
+  ],
+  "uploader/biliup/uploader/bilibili.rs": [
+    "53f8ed004d289a5e0757131d43c86122ab86f291c5563e9bc5092837c74e2cdf",
+    "db326a2e726b4c633bb09412c7c38ea38971c4733a3989ca1551456b952387f9"
+  ],
+  "uploader/biliup/uploader/credential.rs": [
+    "88f2b08424713e1ab267d4ea60081ab8795a0002653c563758462f08876531b3"
+  ],
+  "uploader/biliup/uploader/line.rs": [
+    "3a28ceea785e353e8ee6ff5a6299bbf9b7b2685c49a27b4b3d8a8aa9cc4f75ad"
+  ],
+  "uploader/biliup/uploader/line/upos.rs": [
+    "9da133ad30b261ea4d2f33b0badf21695c15cd9533c985802e30ec33965811d8"
+  ],
+  "uploader/build.sh": [
+    "d623d4106acead2ae19e1278ab10933ade50cd3cc13cbfae711fee5a6e624924"
+  ],
+  "uploader/single_zone.rs": [
+    "43ece049ef331a591287dcb272d8f97ad6c237b3620a0b44666d5a62281b365f",
+    "78bcb56054d71e40d88c0c13c49d047f9fa7bc0e88adcde7bfd09a5e55deff2f"
+  ],
+  "首次配置.command": [
+    "213f60c162a8d113faa17e97453b2a7f726ce28b2b5dd2ba48a6ca3c8a676f8d",
+    "ab8caf979c0b2b7705fe94cb00d9c5c27c99ca693bea25bd50147c7cdedf25a8"
+  ]
+}

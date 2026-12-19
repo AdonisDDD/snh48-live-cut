@@ -1,0 +1,16 @@
+[package]
+name = "palette"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+[workspace]
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+gpui-component = "=1.0.0"
+gpui-kit-assets = "=1.0.0"
+[profile.dev]
+debug = 0
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }

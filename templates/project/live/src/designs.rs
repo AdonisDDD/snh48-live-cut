@@ -1,4 +1,4 @@
-//! 按成员和节目类型管理可复用的创意。只保存名称与构思，不保存单条时间轴。
+// 按成员和节目类型管理可复用的创意。只保存名称与构思，不保存单条时间轴。
 use super::*;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 

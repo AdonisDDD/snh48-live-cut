@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+umask 077
+base=$(CDPATH='' cd "$(dirname "$0")" && pwd)
+[ ! -L .tmp ] && [ ! -L .tmp/installer ] || exit 1
+mkdir -p .tmp
+export TMPDIR="$PWD/.tmp"
+case " $* " in *" --online "*) ;; *) export CARGO_NET_OFFLINE=true ;; esac
+# ZIP extraction may preserve mtimes older than the build. This is a Cargo
+# freshness key, never an integrity or authorization check.
+IDOLCUT_SOURCES=$(cd "$base/.." && find scripts templates references -name target -prune -o -type f \( -name '*.rs' -o -name '*.sql' -o -name '*.csv' -o -name '*.json' -o -name 'Cargo.*' \) -exec cksum {} + | LC_ALL=C sort | cksum)
+export IDOLCUT_SOURCES
+exec cargo run --quiet --locked --target-dir .tmp/installer --manifest-path "$base/installer/Cargo.toml" -- "$@"

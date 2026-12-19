@@ -1,4 +1,5 @@
-// Adapted from biliup v1.3.8. Copyright (c) 2019 ForgQi. See uploader/biliup-LICENSE (MIT).
+// Adapted from biliup v1.3.8. Copyright (c) 2019 ForgQi. See uploader/LICENSE (MIT).
+const _: Option<&str> = option_env!("IDOLCUT_SOURCES");
 use futures::Stream;
 use rand::distributions::uniform::{UniformFloat, UniformSampler};
 use std::future::Future;

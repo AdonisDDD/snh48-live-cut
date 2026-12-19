@@ -1,0 +1,366 @@
+use super::*;
+use ledger::{Job, rows, safe};
+use rusqlite::{Connection, params};
+use std::{fs::File, sync::OnceLock};
+
+static INSTALL: OnceLock<File> = OnceLock::new();
+static LOCK: OnceLock<File> = OnceLock::new();
+pub fn lock(root: &Path, args: &[String]) -> Result<()> {
+    let checking = env::var_os("IDOLCUT_INSTALL_CHECK").is_some()
+        && (args == ["db", "init"] || args == ["account", "--help"]);
+    if !checking {
+        fs::create_dir_all(safe(root, ".tmp")?)?;
+        let guard = File::options()
+            .create(true)
+            .append(true)
+            .open(safe(root, ".tmp/install.lock")?)?;
+        guard.try_lock_shared().context("正在升级，稍后重试")?;
+        ensure!(
+            !safe(root, ".tmp/rollback")?.try_exists()?,
+            "安装中断，请先运行升级恢复"
+        );
+        INSTALL
+            .set(guard)
+            .map_err(|_| anyhow::anyhow!("重复安装锁"))?;
+    }
+    fs::create_dir_all(safe(root, "data")?)?;
+    for p in [
+        "data/recordings.sqlite3",
+        "data/support_colors.sqlite3",
+        "data/members.sqlite3",
+        "data/designs.sqlite3",
+        "data/current.js",
+        "Source",
+        "Export",
+        ".tmp",
+        "Config",
+        ".tools/bin",
+        ".tools/speech",
+        ".tools/models",
+    ] {
+        let path = safe(root, p)?;
+        if path.is_file() {
+            ledger::identity(&path)?;
+        }
+    }
+    if args == ["queue", "--json"] && read_queue_db(root)?.is_some() {
+        return Ok(());
+    }
+    let path = safe(root, "data/workflow.lock")?;
+    let file = File::options().append(true).create(true).open(&path)?;
+    ledger::identity(&path)?;
+    if args.get(2).is_some_and(|s| s == "unsubmitted") {
+        file.try_lock()
+            .context("投稿或其他操作仍在进行，不能退回复核")?;
+    } else {
+        file.lock()?;
+    }
+    LOCK.set(file)
+        .map_err(|_| anyhow::anyhow!("重复的工作流锁"))?;
+    Ok(())
+}
+// Pass the same open file description on stdin so a surviving uploader keeps the lock.
+pub fn submission_lock() -> Result<Stdio> {
+    Ok(LOCK.get().context("缺少投稿锁")?.try_clone()?.into())
+}
+pub fn route(root: &Path, args: &[String]) -> Result<bool> {
+    let words = args.iter().map(String::as_str).collect::<Vec<_>>();
+    let args = words.as_slice();
+    match args {
+        ["submit", rest @ ..] => {
+            posting::preview(root, rest)?;
+            return Ok(true);
+        }
+        ["configure", rest @ ..] => {
+            configure::run(root, rest)?;
+            return Ok(true);
+        }
+        ["queue", "--json"]
+        | [
+            "account" | "plan" | "batch" | "cleanup" | "posts" | "audit" | "season" | "rejected"
+            | "zone",
+            ..,
+        ]
+        | ["cut", _, "seal", ..] => (),
+        _ => return Ok(false),
+    }
+    let snapshot = if args == ["queue", "--json"] {
+        read_queue_db(root)?
+    } else {
+        None
+    };
+    let db = match snapshot {
+        Some(db) => db,
+        None => recordings::open(root)?,
+    };
+    let member = || profile::current(root).map(|m| m.id);
+    match args {
+        ["queue", "--json"] => {
+            let current = members::readonly(root, &profile::current_id(root)?)?;
+            db.execute_batch("BEGIN DEFERRED")?;
+            let mut jobs=rows(&db,"SELECT b.batch,b.live_id,b.plan,b.revision,b.keep,r.status,r.edit_status,
+                p.phase,p.ordinal,p.total,c.clip_id,CASE WHEN p.phase!='ready' THEN p.version END AS version,p.bvid,v.folder,s.uid AS sealed_uid,s.sealed,a.attempt,a.result AS attempt_result,a.uid AS original_uid,m.uid AS bound_uid,coalesce(e.epoch,0) AS binding_epoch,json_extract(s.snapshot,'$.binding_epoch') AS sealed_epoch
+                FROM batch_jobs b JOIN recordings r USING(member_id,live_id)
+                LEFT JOIN cut_progress p USING(member_id,live_id)
+                LEFT JOIN candidates c ON c.batch=b.batch AND c.member_id=b.member_id AND c.live_id=b.live_id
+                    AND c.position=coalesce(p.ordinal,1)
+                LEFT JOIN render_versions v ON v.version=p.version AND v.clip_id=c.clip_id AND p.phase!='ready'
+                LEFT JOIN review_seals s ON s.version=v.version
+                LEFT JOIN submission_attempts a ON a.version=v.version
+                LEFT JOIN member_accounts m ON m.member_id=b.member_id
+                LEFT JOIN binding_epochs e ON e.member_id=b.member_id
+                WHERE b.member_id=? AND b.closed=0 ORDER BY b.created,b.live_id",[current.id])?;
+            for job in &mut jobs {
+                let next = match job["phase"].as_str() {
+                    Some("submitting") => "reconcile_original_account",
+                    Some("posted") => "verify_receipt",
+                    Some("rendering") => "recover",
+                    Some("review")
+                        if !job["sealed"].is_null()
+                            && (job["sealed_uid"] != job["bound_uid"]
+                                || job["sealed_epoch"] != job["binding_epoch"]) =>
+                    {
+                        "revise_and_review"
+                    }
+                    Some("review") if !job["sealed"].is_null() => "review_locked_version",
+                    Some("review") => "inspect_and_seal",
+                    _ if job["edit_status"] == "done" || job["edit_status"] == "skipped" => {
+                        "preview_cleanup"
+                    }
+                    _ if job["status"] != "downloaded" => "check_source",
+                    _ if job["plan"].is_string() => "render_next",
+                    _ => "analyze",
+                };
+                job["next"] = json!(next);
+            }
+            let pending=rows(&db,"SELECT p.live_id,p.clip_id,p.version,p.uid,p.bvid,p.state,p.reason,p.error,p.target,
+                p.zone_ok,p.statement_ok,p.season_ok,p.public_ok,d.action,d.replacement
+                FROM posts p LEFT JOIN rejection_decisions d USING(version)
+                LEFT JOIN candidates c ON c.clip_id=d.replacement
+                WHERE p.member_id=? AND (p.public_ok=0 OR p.season_ok IS NOT 1 OR p.error IS NOT NULL)
+                AND (d.action IS NULL OR (d.action='revise' AND (d.replacement IS NULL OR c.state='waiting')))
+                ORDER BY p.submitted,p.bvid",[current.id])?;
+            let standalone = rows(
+                &db,
+                "SELECT r.live_id,r.started_at,r.kind,r.status,r.edit_status FROM recordings r WHERE member_id=? AND edit_status NOT IN ('done','skipped') AND NOT EXISTS(SELECT 1 FROM batch_jobs b WHERE r.member_id=b.member_id AND r.live_id=b.live_id AND b.closed=0) ORDER BY r.started_at DESC",
+                [current.id],
+            )?;
+            db.execute_batch("COMMIT")?;
+            reply::put(
+                json!({"member_id":current.id.to_string(),"name":current.name,"jobs":jobs,"pending":pending,"unbatched":standalone,"next":if !jobs.is_empty()||!pending.is_empty(){"inspect_queue"}else if !standalone.is_empty(){"select_recording"}else{"none"}}),
+            );
+        }
+        ["account", rest @ ..] => account::run(&db, root, rest)?,
+        ["posts"] => {
+            for p in rows(
+                &db,
+                "SELECT uid,member_id,live_id,title,bvid,aid,submitted,zone_ok,statement_ok,season_ok,state,description,reason,last_check,error,target,d.action AS rejection_action,d.replacement AS replacement_clip_id FROM posts LEFT JOIN rejection_decisions d USING(version) ORDER BY submitted DESC",
+                [],
+            )? {
+                reply::append("posts", p.clone());
+                println!("{p}")
+            }
+        }
+        ["batch", "begin", lives @ ..] => {
+            let tx = db.unchecked_transaction()?;
+            let b = ledger::begin(&tx, root, member()?, lives)?;
+            tx.commit()?;
+            reply::put(json!({"batch":b,"next":"register_or_download"}));
+            println!("{b}");
+        }
+        ["batch", "list"] => {
+            for b in rows(
+                &db,
+                "SELECT * FROM batch_jobs WHERE member_id=? AND closed=0 ORDER BY created,live_id",
+                [member()?],
+            )? {
+                reply::append("jobs", b.clone());
+                println!("{b}")
+            }
+        }
+        ["batch", mode @ ("keep" | "release"), batch] => {
+            ensure!(
+                db.execute(
+                    "UPDATE batch_jobs SET keep=? WHERE batch=? AND member_id=? AND closed=0",
+                    params![*mode == "keep", batch, member()?]
+                )? > 0,
+                "没有该批次"
+            )
+        }
+        ["plan", "show", live, "--json"] => {
+            let job = Job {
+                db: &db,
+                root,
+                member: member()?,
+                live,
+            };
+            let b = job.batch()?;
+            let path = b.plan.context("尚无待恢复方案")?;
+            let data: Value = serde_json::from_slice(&fs::read(safe(root, &path)?)?)?;
+            let mut lines = vec![];
+            for c in data["clips"].as_array().context("方案异常")? {
+                let id = c["clip_id"].as_str().context("缺少候选身份")?;
+                for (i, line) in c["lines"].as_array().into_iter().flatten().enumerate() {
+                    lines.push(json!({"clip_id":id,"line":i+1,"line_id":plan::line_id(id,line)?,"text":line[2]}));
+                }
+            }
+            reply::put(json!({"path":path,"batch":b.id,"revision":b.revision,"lines":lines}));
+        }
+        ["plan", "show", live] => {
+            let member = member()?;
+            let b = Job {
+                db: &db,
+                root,
+                member,
+                live,
+            }
+            .batch()?;
+            println!("{}", b.plan.context("尚无待恢复方案")?);
+            for c in rows(
+                &db,
+                "SELECT position,clip_id,state FROM candidates WHERE batch=? AND member_id=? AND live_id=? AND position IS NOT NULL ORDER BY position",
+                params![b.id, member, live],
+            )? {
+                println!(
+                    "{} {} {}",
+                    c["position"],
+                    c["clip_id"].as_str().unwrap_or_default(),
+                    c["state"].as_str().unwrap_or_default()
+                );
+            }
+        }
+        ["plan", "save"] | ["plan", "amend", _, "--confirmed"] => {
+            let member = member()?;
+            let amend = args[1] == "amend";
+            let mut data: Value = if amend {
+                serde_json::from_slice(&fs::read(args[2])?)?
+            } else {
+                serde_json::from_reader(std::io::stdin().lock())?
+            };
+            let live = data["live_id"]
+                .as_str()
+                .context("请用字符串指定直播 ID")?
+                .to_owned();
+            if !amend {
+                ensure!(
+                    Job {
+                        db: &db,
+                        root,
+                        member,
+                        live: &live
+                    }
+                    .current()?
+                    .is_none_or(|b| b.plan.is_none()),
+                    "已有方案，先查 plan show"
+                )
+            }
+            let rev = plan::prepare(&db, root, member, &live, &mut data, amend)?;
+            reply::put(
+                json!({"live_id":live,"path":rev.path,"revision":rev.number,"ordinal":rev.ordinal,"next":if rev.finished{"preview_cleanup"}else{"render_next"}}),
+            );
+            if rev.finished {
+                print!("已按确认移除剩余候选，本场结束 ")
+            } else if amend {
+                print!("已更新，请使用新方案 ")
+            }
+            println!("{}", rev.path)
+        }
+        ["cleanup", batch, flags @ ..] => {
+            let who = member()?;
+            let mut apply = false;
+            let mut offline = false;
+            let mut supplied = None;
+            let mut it = flags.iter().copied();
+            while let Some(flag) = it.next() {
+                match flag {
+                    "--offline" if !offline => offline = true,
+                    "--apply" if !apply => apply = true,
+                    "--preview-id" if supplied.is_none() => {
+                        supplied = Some(it.next().context("缺少预览标识")?)
+                    }
+                    _ => bail!("清理参数无效"),
+                }
+            }
+            let preview = cleanup::preview_id(&db, root, who, batch)?;
+            if apply {
+                if !domain::preview_matches(supplied.map(str::as_bytes), preview.as_bytes()) {
+                    reply::put(
+                        json!({"status":"needs_input","error":"preview_required","next":"preview_cleanup"}),
+                    );
+                    bail!("先预览当前批次，使用 --apply --preview-id 标识");
+                }
+                if !offline {
+                    audit::pending(&db, root, None, Some(batch), None)?;
+                }
+                ensure!(
+                    cleanup::preview_id(&db, root, who, batch)? == preview,
+                    "核验内容已变化，请重新预览"
+                );
+            } else {
+                ensure!(supplied.is_none(), "预览不接受旧标识");
+                reply::put(json!({"applied":false}));
+            }
+            let conflicts = cleanup::run(&db, root, batch, apply)?;
+            let remaining: i64 = db.query_row(
+                "SELECT count(*) FROM batch_jobs WHERE batch=? AND closed=0",
+                [batch],
+                |r| r.get(0),
+            )?;
+            let summary = json!({"schema":1,"batch":batch,"preview_id":preview,"applied":apply,"open_jobs":remaining,"conflicts":conflicts,"next":if conflicts!=0{"inspect_conflicts"}else if !apply{"check_preview"}else if remaining>0{"queue"}else{"none"}});
+            println!("{summary}");
+            reply::put(summary);
+            ensure!(
+                !apply || conflicts == 0,
+                "清理存在未结错误，请核对文件，保留处理记录"
+            );
+        }
+        ["cut", live, "seal", version, target] => {
+            posting::seal(&db, root, member()?, live, version, target)?
+        }
+        ["rejected", action @ ("revise" | "abandon"), bv] => {
+            let tx = db.unchecked_transaction()?;
+            rejection::decide(&tx, root, member()?, bv, action)?;
+            tx.commit()?;
+        }
+        ["audit", "pending"] => audit::pending(&db, root, Some(member()?), None, None)?,
+        ["audit", bv] => audit::pending(&db, root, None, None, Some(bv))?,
+        ["zone", bv, rest @ ..] => audit::zone(&db, root, bv, rest)?,
+        ["season", "add", bv, target] => audit::add(&db, root, bv, target)?,
+        ["season", "fill", batch, target] => audit::fill(&db, root, member()?, batch, target)?,
+        ["season", "list"] | ["season", "sections", _] => {
+            let owner = account::binding(&db, member()?)?;
+            if let Some(id) = args.get(2) {
+                account::uid(id)?;
+            }
+            let items = account::Session::open(&owner)?.season(root, &args[1..])?;
+            reply::put(json!({"uid":owner,"items":items}));
+            println!("{items}")
+        }
+        _ => bail!("参数不完整或不支持，见 ./idolcut --help"),
+    }
+    Ok(true)
+}
+
+pub fn can_export(db: &Connection, uid: i64, id: i64) -> Result<()> {
+    ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM cut_progress WHERE member_id=?) OR EXISTS(SELECT 1 FROM batch_jobs WHERE member_id=? AND live_id=? AND closed=0)",rusqlite::params![uid,uid,id.to_string()],|r|r.get::<_,bool>(0))?,"存在逐条任务，不能切换到本地整批导出");
+    Ok(())
+}
+
+pub fn exported(db: &Connection, uid: i64, id: i64, dir: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO local_exports(member_id,live_id,folder) VALUES(?,?,?)",
+        rusqlite::params![uid, id.to_string(), dir],
+    )?;
+    println!("已本地导出，未投稿 {dir}");
+    Ok(())
+}
+
+fn read_queue_db(root: &Path) -> Result<Option<Connection>> {
+    let path = safe(root, "data/recordings.sqlite3")?;
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let v: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    Ok((v == 2).then_some(db))
+}

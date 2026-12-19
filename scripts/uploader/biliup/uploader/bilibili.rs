@@ -1,4 +1,4 @@
-// Adapted from biliup v1.3.8. Copyright (c) 2019 ForgQi. See uploader/biliup-LICENSE (MIT).
+// Adapted from biliup v1.3.8. Copyright (c) 2019 ForgQi. See uploader/LICENSE (MIT).
 use crate::ReqwestClientBuilderExt;
 use crate::error::{Kind, Result};
 use crate::uploader::credential::LoginInfo;
@@ -113,8 +113,8 @@ pub struct Studio {
     #[serde(default)]
     pub no_reprint: u8,
 
-    /// 仅自己可见
-    #[cfg_attr(feature = "cli", clap(long))]
+    /// 兼容旧版公开投稿参数，由项目入口拒绝非零值。
+    #[cfg_attr(feature = "cli", clap(long, default_value = "0", hide = true))]
     #[serde(default)]
     pub is_only_self: Option<u8>,
 
