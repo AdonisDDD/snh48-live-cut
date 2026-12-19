@@ -4,9 +4,32 @@
 
 ## 成员与点色
 
-- `./idolcut members find 姓名` 查询身份、ID 和已有主色。未找到才按授权更新一次，重名先消歧。新增用 `./idolcut member 姓名或ID`，已有有效配色时复用。改色用 `./idolcut color [成员]`，给定成员时不切换当前成员。只能让用户在本机 **24 色色卡**点选，首色为主色，可按顺序选辅色。拒绝手填色名、色号、编号及近似匹配。取消保留原设置。已有成员用 `./idolcut use 成员ID` 切换，有效配色直接沿用。旧主色不在色卡内时显示「需重新点选应援色」，保留旧记录，制作前由用户重新点选。
-- `./idolcut profile` 核对成员、配色、投稿 UID、类型偏好和默认创意，`./idolcut design list` 查看其他构思。成员素材按 ID 隔离，只沿用适用的明确偏好。无配置时直接为第一条设计，与视频和封面一起复核。
+- `./idolcut members find 姓名` 核实身份和主色，重名先消歧。有效配色直接复用。用户明确给出主辅色时用 `./idolcut color 成员ID --name 主色名 辅色名 --json`，单色省略辅色。只接受内置 24 色的唯一精确名称或别名，按顺序整体保存，拒绝近似匹配、编号、色值、重复和歧义。核对返回的 palette.ordered。不得猜色、直接改库或切换主播。
+- 未指定时新增用 `./idolcut member 姓名或ID`，更改用 `./idolcut color 成员ID` 打开色卡。匹配失败或旧色无效时请用户明确色名或点选，取消保留旧值。切换用 `./idolcut use 成员ID`。
+- `./idolcut profile` 核对当前成员，`./idolcut design list` 查看其他构思。成员素材按 ID 隔离，只沿用适用的明确偏好。无配置时根据素材设计，按成员模式制作。
 - 仅点色时缺少图形工具，可在项目根目录运行 `sh "$SKILL_DIR/scripts/install" --palette`。色卡独立使用 GPUI 和 GPUI Kit，命令行查人及渲染无需打开窗口。
+
+## 成员设置
+
+- 用 `./idolcut settings 姓名或ID --json` 查看指定成员的 `profile`，无需切换成员。核对 `member_id`、`mode`、`account_uid`、`palette`、`preferences` 和 `creatives`。同名用 ID，直播和电台共用该成员的模式。
+- 明确要求改模式时执行 `./idolcut settings 成员ID serial` 或 `./idolcut settings 成员ID direct`。未配置默认串行。只改模式就到此结束，不处理队列。指定任务要先看样片或只剪不投时遵守本次范围，不改长期设置。
+- 模式和偏好保存在 `data/recordings.sqlite3` 的 `member_settings`。更新偏好用 `./idolcut settings 成员ID update --json`，由 Codex 从标准输入提供 JSON 合并补丁。仅填写有变更的 `live`、`radio`、`season` 字段，明确清除时才传 null。核对回读结果及未改动字段。封面记录资源路径，场景映射放在对应类型的 `scenes`。合集信息只作参考，实际投稿前按当前登录账号核实。
+- 旧版 `Config/member.json` 仅供首次迁移。后续不重建或双写该文件。用户要求不留备份时，先逐成员逐字段核对迁移结果，确认没有遗漏或冲突再移除旧配置并重新回读。账号绑定、配色和创意继续走各自命令。凭据只在本机配置。
+
+## 关注主题
+
+用 `./idolcut settings 成员ID keywords person 对方姓名或ID 昵称 别称 同音误识别 --json` 关联已核实的叫法，参数按需提供。按规则范围和对方成员 ID 合并，保留原有别名、语境和含义。重名用 ID 核实，删除指定人员用 `keywords remove person:对方ID`。文本命中仍需 Codex 结合声画判断是否指本人。
+
+`./idolcut settings global keywords --json` 查全局规则，`./idolcut settings 成员ID keywords --json` 查该成员生效的全局和个人规则。两组叠加，成员规则只对该 ID 有效。仅在本机 `data/recordings.sqlite3` 的 `keyword_rules` 维护，勿复制到模板、场景或发布文案。
+
+- 在 `keywords` 后加 `add 词一 词二` 新增，已有规则不覆盖。`remove 词一 词二` 仅删除指定范围的词。文字主题与人员同名时用 `remove term:主题` 指明文字主题。批量修改失败会整体回滚。
+- 有特定语境时用 `./idolcut settings 成员ID keywords update --json`，全局用 `global` 替代 ID。标准输入传 JSON 数组，按主题完整替换对应规则，其余保留。先回读旧值，保留用户未要求更改的部分。检查结果和范围。
+
+```json
+[{"term":"活动延期","meaning":"关注已公布活动推迟的讨论，区分个人迟到。","aliases":["改期","往后挪"],"context":["活动","见面会"]}]
+```
+
+`meaning` 写清主体、关系、范围和容易混淆的情况。`term` 为主题名。`aliases` 供定位其他说法，`context` 非空时仅提示前后各 24 个归一化字符内含限定词的别名。主题名始终可提示。定位不到也要[结合语境判断](editing.md#逐条判断关注主题)。改词不会改模式或授权投稿。
 
 ## 1. 先区分本地资料和新项目
 
@@ -63,7 +86,7 @@
 | 用户按第 4 节确认已加载，或主动选择本机缓存 | `.tools/bin/roster init --yaya-cache` |
 
 - 程序仅为项目创建 `data/members.sqlite3`，不会把原始响应写入技能。`init` 遇到已有非空库直接复用，不覆盖、不联网。主动更新用下方的 `refresh`。支持原始名册或带 `updatedAt` 和 `data` 的项目快照。原始名册以导入时间记录，不能据此声称上游的更新时间。
-- 检查记录总数和有 ID 的条数，用 `.tools/bin/roster find 姓名` 查目标成员。只保留 ID、姓名、团体、队伍与在团状态。若同名请用户消歧，缺稳定 ID 时不要猜测。查询时没有记录显示“未设置”，旧主色不在内置色卡中显示“需重新点选应援色”，有效主色显示色号。新增或修改必须在完整项目的 24 色色卡点选，独立名册工具不写颜色。
+- 检查记录总数和有 ID 的条数，用 `.tools/bin/roster find 姓名` 查目标成员。只保留 ID、姓名、团体、队伍与在团状态。若同名请用户消歧，缺稳定 ID 时不要猜测。颜色按[成员与点色](#成员与点色)维护，独立名册工具不写颜色。
 - 这是名册初始化和查询工具。仅要求初始化时到此结束。若用独立工具建库，完整项目就绪后再执行 `./idolcut db init` 补齐其余数据库。完整切片任务按[项目准备指南](project.md)使用随包工具。若需要清单和下载且项目缺少实现，由 Codex 按[接入指南](replay.md)直接查牙牙源码并补齐。
 
 ## 更新名册
@@ -79,7 +102,8 @@
 
 - 不带来源的 `find` 只查本地。命中后不访问任何外部来源。`refresh` 不带来源时只读项目的离线快照。已有库更新受阻则保留原库，不因缺一个成员要求用户安装牙牙消息。更新后仍无结果就说明无法确认，不扩大任务范围。
 - 提交前校验格式、ID、时间和已有 ID 覆盖情况。旧快照、重复 ID、缺少旧 ID 或写入异常均停止，事务回滚。原始名册没有上游时间时记录导入时间。刷新只更新成员库，配色、创意、已处理场次和复核进度保持不变。按成员 ID 核实 `./idolcut profile`，新成员用 `./idolcut member 姓名` 打开 24 色色卡点选。
-- 旧版模板项目若没有上述命令，由 Codex 按[升级已有项目](project.md#升级已有项目)更新名册工具并重新构建。已有独立 IdolCut 实现的项目按自己的帮助使用 `members import` 等现成命令，不覆盖本机回放实现。
+- `./idolcut members import 完整快照.json` 可离线建库或更新。只有逐个确认确实应移除的 ID 后才附加 `--allow-removed ID,ID`，实际缺失集合必须完全相同。`./idolcut members sync` 仅在用户明确选择时读取本机缓存，缓存不存在时沿用本地名册或内置快照。查回放时若尚未建库，有内置快照的项目只在内存中解析。
+- 旧版模板项目若没有上述命令，按[升级已有项目](project.md#升级已有项目)更新名册工具并重新构建，保留本机回放实现。
 
 ## 4. 只有 Skill 且 Cloudflare 拦截公开名册
 

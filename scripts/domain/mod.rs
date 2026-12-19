@@ -4,8 +4,72 @@
 use vstd::prelude::*;
 
 // Cargo tracks option_env! in every consumer, even for backdated ZIP entries.
-pub const VERSION: &str = "1.0.1";
+pub const VERSION: &str = "1.0.2";
 const _: Option<&str> = option_env!("IDOLCUT_SOURCES");
+
+mod policy;
+pub use policy::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r <==> (ended && !pending && segments > 0)))]
+pub fn complete_playlist(ended: bool, pending: bool, segments: usize) -> bool {
+    ended && !pending && segments != 0
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    !same_day ==> r == Some(1usize),
+    same_day && previous < usize::MAX ==> r.is_some() && r.unwrap() == previous + 1,
+    r.is_none() <==> (same_day && previous == usize::MAX)))]
+pub fn daily_number(previous: usize, same_day: bool) -> Option<usize> {
+    if !same_day {
+        Some(1)
+    } else if previous == usize::MAX {
+        None
+    } else {
+        Some(previous + 1)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r <==> (requested && needed)))]
+pub fn fetch_media(requested: bool, needed: bool) -> bool {
+    requested && needed
+}
+
+// Imported media may omit our tag. A conflicting tag always fails.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r == (same || (manual && !tagged)),
+    !manual && r ==> same,
+    tagged && !same ==> !r))]
+pub fn media_owner(manual: bool, tagged: bool, same: bool) -> bool {
+    if tagged || !manual { same } else { true }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RosterAction {
+    Reuse,
+    Initialize,
+    Refresh,
+    Reject,
+}
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    (r == RosterAction::Reuse) <==> (populated && !refresh),
+    (r == RosterAction::Initialize) <==> (!populated && !refresh),
+    (r == RosterAction::Refresh) <==> (populated && refresh),
+    (r == RosterAction::Reject) <==> (!populated && refresh)))]
+pub fn roster_action(populated: bool, refresh: bool) -> RosterAction {
+    if populated {
+        if refresh {
+            RosterAction::Refresh
+        } else {
+            RosterAction::Reuse
+        }
+    } else if refresh {
+        RosterAction::Reject
+    } else {
+        RosterAction::Initialize
+    }
+}
 
 // Timestamp arithmetic uses a wider signed type even after clock rollback.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (manual || !known || now as int - last as int >= 300)))]
@@ -162,6 +226,136 @@ pub fn rectangle(x: usize, y: usize, w: usize, h: usize) -> bool {
     w > 0 && h > 0 && x <= 1920 && y <= 1080 && w <= 1920 - x && h <= 1080 - y
 }
 
+// Signals are deliberately not an input: neither a literal match nor its
+// absence can authorize publication.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Keyword {
+    Clear,
+    Warn,
+    Skip,
+    Collect,
+}
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r == Keyword::Clear <==> (!enabled || (complete && reviewed && unrelated)),
+    r == Keyword::Warn <==> (enabled && !direct && !(complete && reviewed && unrelated)),
+    r == Keyword::Skip <==> (enabled && direct && complete && reviewed && !unrelated),
+    r == Keyword::Collect <==> (enabled && direct && (!complete || !reviewed)),
+    direct && enabled && r == Keyword::Clear ==> complete && reviewed && unrelated))]
+pub fn keyword_action(
+    enabled: bool,
+    direct: bool,
+    reviewed: bool,
+    unrelated: bool,
+    complete: bool,
+) -> Keyword {
+    if !enabled || (complete && reviewed && unrelated) {
+        Keyword::Clear
+    } else if !direct {
+        Keyword::Warn
+    } else if !complete || !reviewed {
+        Keyword::Collect
+    } else {
+        Keyword::Skip
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r <==> (owner == 0 || (member > 0 && owner == member))))]
+pub fn keyword_scope(owner: i64, member: i64) -> bool {
+    owner == 0 || (owner > 0 && owner == member)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r <==> (0 <= start && start <= a && a < b && b <= end),
+    r ==> start < end && a >= 0 && b > 0))]
+pub fn keyword_interval(start: i64, end: i64, a: i64, b: i64) -> bool {
+    0 <= start && start <= a && a < b && b <= end
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r <==> (a >= 0 && start >= 0 && a < b && start < end && a < end && start < b),
+    b == start || end == a ==> !r))]
+pub fn keyword_overlap(a: i64, b: i64, start: i64, end: i64) -> bool {
+    a >= 0 && start >= 0 && a < b && start < end && a < end && start < b
+}
+
+// A direct run requires a verified roster for every remaining candidate.
+// The count is over distinct IDs including the host exactly once.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r <==> (known && host_color && colored as int == guests as int + 1),
+    !known || !host_color || colored <= guests ==> !r))]
+pub fn cast_ready(known: bool, host_color: bool, guests: usize, colored: usize) -> bool {
+    known && host_color && colored > 0 && colored - 1 == guests
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r <==> (id>0 && (id==host || declared))))]
+pub fn speaker_known(id: i64, host: i64, declared: bool) -> bool {
+    id > 0 && (id == host || declared)
+}
+
+// A direct run is confined to one explicit request and fresh renders.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r == (direct && requested && phase == Phase::Review && fresh && !repair &&
+        same_owner && same_config && same_output),
+    (!direct || !requested || repair || !fresh) ==> !r))]
+pub fn direct_allowed(
+    direct: bool,
+    requested: bool,
+    phase: Phase,
+    fresh: bool,
+    repair: bool,
+    same_owner: bool,
+    same_config: bool,
+    same_output: bool,
+) -> bool {
+    direct
+        && requested
+        && matches!(phase, Phase::Review)
+        && fresh
+        && !repair
+        && same_owner
+        && same_config
+        && same_output
+}
+
+// The next render must be the immediate successor of a recorded outcome.
+// An identified rejection is deferred separately, never counted as verified.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r == (0 < current <= total &&
+       ((current == total && next.is_none()) ||
+        (current < total && next == Some((current+1) as usize) && ready)) &&
+       ((skipped && !receipt && !verified && !rejected) ||
+        (!skipped && receipt && verified != rejected))),
+    r && next.is_some() ==> current < next.unwrap() <= total,
+    r && next.is_none() ==> current == total))]
+pub fn continue_run(
+    current: usize,
+    total: usize,
+    next: Option<usize>,
+    ready: bool,
+    skipped: bool,
+    receipt: bool,
+    verified: bool,
+    rejected: bool,
+) -> bool {
+    let phase = if skipped {
+        Phase::Review
+    } else {
+        Phase::Posted
+    };
+    let Some((expected, _)) = outcome(
+        phase, current, total, false, skipped, receipt, verified, rejected,
+    ) else {
+        return false;
+    };
+    match next {
+        None => expected == 0,
+        Some(n) => ready && expected > 0 && n == expected,
+    }
+}
+
 // A failed or interrupted render can only move back to ready or forward to review.
 // Only an explicit reconciliation may retire a submitting version and return to ready.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -295,9 +489,8 @@ pub enum Edit {
     r == (!active && (
         (to == Edit::Pending && from != Edit::Pending && !open_batch) ||
         (to == Edit::Review && (from == Edit::Pending || from == Edit::Failed)) ||
-        ((to == Edit::Editing || to == Edit::Skipped) &&
-            (from == Edit::Pending || from == Edit::Review || from == Edit::Failed)) ||
-        ((to == Edit::Done || to == Edit::Failed) && from == Edit::Editing))),
+        (to == Edit::Skipped && (from == Edit::Pending || from == Edit::Review || from == Edit::Failed)))),
+    r ==> (to==Edit::Pending || to==Edit::Skipped || to==Edit::Review),
     r ==> from != to,
     (from == Edit::Done || from == Edit::Skipped) && r ==> to == Edit::Pending && !open_batch))]
 pub fn change(from: Edit, to: Edit, active: bool, open_batch: bool) -> bool {
@@ -308,9 +501,7 @@ pub fn change(from: Edit, to: Edit, active: bool, open_batch: bool) -> bool {
     match (from, to) {
         (Pending, Pending) => false,
         (_, Pending) => !open_batch,
-        (Pending | Failed, Review)
-        | (Pending | Review | Failed, Editing | Skipped)
-        | (Editing, Done | Failed) => true,
+        (Pending | Failed, Review) | (Pending | Review | Failed, Skipped) => true,
         _ => false,
     }
 }

@@ -25,7 +25,7 @@ pub fn statement(text: &str) -> Option<i32> {
         _ => None,
     }
 }
-fn config(root: &Path) -> Result<Value> {
+pub(crate) fn config(root: &Path) -> Result<Value> {
     let cfg: Value = serde_json::from_slice(
         &fs::read(safe(root, "biliup.json")?).context("请核对 biliup.json")?,
     )?;
@@ -215,6 +215,10 @@ fn metadata(root: &Path, rec: &Path, kind: &str) -> Result<(String, String, Stri
     );
     Ok((group.into(), name.into(), stamp[..8].into()))
 }
+pub fn prefix(day: &str, name: &str) -> Result<String> {
+    let stamp = Date::parse_from_str(day, "%Y%m%d")?;
+    Ok(format!("{} {name}", stamp.format("%y%m%d")))
+}
 fn prepare(
     root: &Path,
     path: &Path,
@@ -225,8 +229,7 @@ fn prepare(
 ) -> Result<(Vec<String>, Vec<&'static str>)> {
     let (_, topic) = package(path)?;
     let (group, name, day) = metadata(root, rec, kind)?;
-    let stamp = Date::parse_from_str(&day, "%Y%m%d")?;
-    let prefix = format!("{} {name}", stamp.format("%y%m%d"));
+    let prefix = prefix(&day, &name)?;
     let mut args = vec![
         format!("--title={prefix}：{topic}"),
         format!("--desc={prefix} {kind}"),
@@ -252,7 +255,7 @@ pub fn preview(root: &Path, words: &[&str]) -> Result<()> {
     if words == ["--check-config"] {
         let issues = options(&cfg, &mut vec![])?;
         ensure!(issues.is_empty(), "{}", issues.join("\n"));
-        println!("投稿默认配置检查通过，实际稿件仍需逐条复核");
+        println!("投稿默认配置检查通过，发布前按成员模式核对授权");
         return Ok(());
     }
     let (folder, mut rest) = words.split_first().context("缺少成片目录")?;
@@ -304,9 +307,18 @@ struct Review<'a> {
 }
 impl Review<'_> {
     fn row(&self, phase: &str) -> Result<Value> {
-        ledger::rows(self.db,"SELECT r.status,r.source_path,r.kind,c.clip_id,p.ordinal,v.folder FROM cut_progress p JOIN recordings r USING(member_id,live_id) JOIN render_versions v USING(version) JOIN candidates c ON c.clip_id=v.clip_id AND c.member_id=p.member_id AND c.live_id=p.live_id JOIN batch_jobs b ON b.batch=c.batch AND b.live_id=p.live_id AND b.member_id=p.member_id WHERE p.member_id=? AND p.live_id=? AND p.version=? AND p.phase=? AND c.position=p.ordinal AND c.state='waiting' AND b.closed=0",params![self.member,self.live,self.version,phase])?.pop().context("成员、候选、版本或阶段不匹配，禁止重复投稿")
+        ledger::rows(self.db,
+            "SELECT r.status,r.source_path,r.kind,c.clip_id,p.ordinal,v.folder
+             FROM cut_progress p JOIN recordings r USING(member_id,live_id)
+             JOIN render_versions v USING(version)
+             JOIN candidates c ON c.clip_id=v.clip_id AND c.member_id=p.member_id AND c.live_id=p.live_id
+             JOIN batch_jobs b ON b.batch=c.batch AND b.live_id=p.live_id AND b.member_id=p.member_id
+             WHERE p.member_id=? AND p.live_id=? AND p.version=? AND p.phase=?
+             AND c.position=p.ordinal AND c.state='waiting' AND b.closed=0",
+             params![self.member,self.live,self.version,phase])?
+             .pop().context("成员、候选、版本或阶段不匹配，禁止重复投稿")
     }
-    fn snapshot(&self, target: &str) -> Result<Value> {
+    fn snapshot(&self, target: &str, direct: bool, notify: bool) -> Result<Value> {
         let row = self.row("review")?;
         let owner = account::binding(self.db, self.member)?;
         ensure!(
@@ -343,12 +355,37 @@ impl Review<'_> {
             None,
         )?;
         ensure!(issues.is_empty(), "{}", issues.join(" / "));
-        let epoch: i64 = self.db.query_row(
-            "SELECT coalesce((SELECT epoch FROM binding_epochs WHERE member_id=?),0)",
-            [self.member],
-            |r| r.get(0),
+        let epoch = epoch(self.db, self.member)?;
+        let mut data = json!({"source_digest":source_digest,"binding_epoch":epoch,"uid":owner,"member_id":self.member,"live_id":self.live,"clip_id":row["clip_id"],"version":self.version,"target":target,"kind":row["kind"],"config":cfg,"topic":topic,"title":&args[0][8..],"args":args});
+        let scan = keywords::Scan::load(self.db, self.root, self.member, self.live)?;
+        let job = ledger::Job {
+            db: self.db,
+            root: self.root,
+            member: self.member,
+            live: self.live,
+        };
+        let clip = plan::pending_clip(job, self.version, n)?;
+        let host = profile::current(self.root)?;
+        let cast = guests::load(self.root, &host, std::slice::from_ref(&clip), n)?;
+        let visual = pipeline::visual(self.root, self.db, &host, self.live)?;
+        let stamp = pipeline::stamp(&visual, &cast, &clip)?;
+        data["files"] = ledger::verify_package(
+            self.db,
+            self.member,
+            self.live,
+            self.version,
+            row["folder"].as_str().context("缺少成片目录")?,
+            &dir,
+            &stamp,
+            clip["title"] == topic && data["title"] == pipeline::title(&visual, &clip)?,
         )?;
-        let mut data = json!({"source_digest":source_digest,"binding_epoch":epoch,"uid":owner,"member_id":self.member,"live_id":self.live,"clip_id":row["clip_id"],"version":self.version,"target":target,"kind":row["kind"],"config":cfg,"topic":topic,"title":&args[0][8..],"args":args,"files":{"视频.mp4":digest(&dir.join("视频.mp4"))?,"封面.jpg":digest(&dir.join("封面.jpg"))?}});
+        data["cast_digest"] = json!(stamp);
+        if let Some(stamp) = scan.snapshot(&clip, direct, notify)? {
+            data["keyword_review"] = json!(stamp);
+        }
+        if direct {
+            data["workflow"] = json!("direct");
+        }
         let original:Option<String>=self.db.query_row("SELECT p.bvid FROM rejection_decisions d JOIN posts p USING(version) WHERE d.replacement=?",[row["clip_id"].as_str()],|r|r.get(0)).optional()?;
         if let Some(bv) = original {
             data["revision_of"] = json!(bv)
@@ -393,6 +430,27 @@ impl Review<'_> {
             "回执候选不符"
         );
         let p = cut::get(&tx, self.member, self.live.parse()?)?.context("缺少进度")?;
+        let attempt: String = tx
+            .query_row(
+                "SELECT uid FROM submission_attempts WHERE version=? AND result='unknown'",
+                [self.version],
+                |r| r.get(0),
+            )
+            .context("缺少当前版本的提交记录")?;
+        ensure!(
+            domain::record_receipt(
+                p.stage()?,
+                exists(
+                    &tx,
+                    "SELECT 1 FROM posts WHERE bvid=? OR version=?",
+                    params![bv, self.version]
+                )?,
+                !attempt.is_empty(),
+                data["uid"] == attempt,
+                p.version() == self.version
+            ),
+            "回执重复或账号、版本异常"
+        );
         ensure!(
             domain::transition(p.stage()?, domain::Phase::Posted, false, false, false),
             "未处于提交阶段"
@@ -415,6 +473,7 @@ pub fn seal(
     live: &str,
     version: &str,
     target: &str,
+    direct: bool,
 ) -> Result<()> {
     if !matches!(target, "standalone" | "awaiting-season") {
         audit::target(target)?;
@@ -427,7 +486,7 @@ pub fn seal(
         live,
         version,
     };
-    let mut data = review.snapshot(target)?;
+    let mut data = review.snapshot(target, direct, true)?;
     if exists(&tx, "SELECT 1 FROM review_seals WHERE version=?", [version])? {
         ensure!(
             review.sealed()? == data,
@@ -442,7 +501,7 @@ pub fn seal(
     tx.commit()?;
     data.as_object_mut().unwrap().remove("files");
     reply::put(
-        json!({"version":version,"live_id":live,"uid":data["uid"],"clip_id":data["clip_id"],"target":target,"title":data["title"],"next":"obtain_version_approval","authorization_required":true}),
+        json!({"version":version,"live_id":live,"uid":data["uid"],"clip_id":data["clip_id"],"target":target,"title":data["title"],"next":if direct{"submit_locked_version"}else{"obtain_version_approval"},"authorization_required":!direct}),
     );
     println!("{}", serde_json::to_string_pretty(&data)?);
     Ok(())
@@ -472,12 +531,32 @@ pub fn recover(
     let aid = audit::confirm(&r.sealed()?, bv, aid)?;
     r.receipt(bv, Some(&aid))
 }
+pub struct DirectRun {
+    pub owner: String,
+    pub epoch: i64,
+    pub config: Value,
+    pub requested: bool,
+    pub target: String,
+    pub inputs: Vec<String>,
+    pub topics: Vec<Value>,
+    pub scope: String,
+}
+
+pub fn epoch(db: &Connection, member: i64) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT epoch FROM binding_epochs WHERE member_id=?),0)",
+        [member],
+        |r| r.get(0),
+    )?)
+}
+
 pub fn publish(
     db: &Connection,
     root: &Path,
     member: i64,
     live: &str,
     version: &str,
+    run: Option<&DirectRun>,
 ) -> Result<Option<String>> {
     let r = Review {
         db,
@@ -493,9 +572,19 @@ pub fn publish(
         bail!("缺少已锁定的复核版本");
     }
     let saved = r.sealed()?;
+    let direct = saved["workflow"] == "direct";
+    ensure!(
+        direct == run.is_some(),
+        "自动版本不得沿用旧授权，请 revise 后逐条复核或重新直发"
+    );
     public(&saved["config"])?;
     let target = saved["target"].as_str().context("缺少去向")?;
-    ensure!(r.snapshot(target)? == saved, "复核后发生变化，需重新复核");
+    let current = r.snapshot(target, direct, true)?;
+    if current["keyword_review"] != saved["keyword_review"] {
+        reply::put(json!({"error":"keyword_review_changed","next":"revise_and_review"}));
+        bail!("关键词或核查依据变化，请重新制作并复核");
+    }
+    ensure!(current == saved, "复核后发生变化，需重新复核");
     let cli = uploader(root)?;
     let session = Session::open(saved["uid"].as_str().context("缺少账号")?)?;
     if !matches!(target, "standalone" | "awaiting-season") {
@@ -524,17 +613,13 @@ pub fn publish(
             domain::transition(p.stage()?, domain::Phase::Submitting, false, false, false),
             profile::current(root)?.id == member,
             p.version() == version,
-            r.snapshot(target)? == saved,
+            r.snapshot(target, direct, false)? == saved,
             account::binding(db, member)? == saved["uid"],
             r.sealed()? == saved
         ),
         "版本或账号发生变化，请重新复核"
     );
-    let epoch: i64 = tx.query_row(
-        "SELECT coalesce((SELECT epoch FROM binding_epochs WHERE member_id=?),0)",
-        [member],
-        |r| r.get(0),
-    )?;
+    let epoch = epoch(&tx, member)?;
     ensure!(
         domain::authorize_attempt(
             r.sealed()? == saved,
@@ -549,6 +634,31 @@ pub fn publish(
         ),
         "此授权已消耗或绑定发生变化，先对账或重新复核"
     );
+    if let Some(scope) = run {
+        let persisted: String = tx.query_row(
+            "SELECT scope FROM direct_scopes JOIN batch_jobs USING(batch,member_id,live_id)
+            WHERE member_id=? AND live_id=? AND closed=0",
+            params![member, live],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            domain::direct_allowed(
+                profile::mode(&tx, member)? == "direct",
+                scope.requested,
+                p.stage()?,
+                direct && p.version() == version,
+                saved.get("revision_of").is_some(),
+                saved["uid"] == scope.owner && epoch == scope.epoch,
+                saved["config"] == scope.config
+                    && target == scope.target
+                    && persisted == scope.scope,
+                current["files"] == saved["files"]
+                    && current["cast_digest"] == scope.inputs[p.ordinal - 1]
+                    && current["keyword_review"] == scope.topics[p.ordinal - 1]
+            ),
+            "直发范围、生成物或成员设置变化，已停止"
+        );
+    }
     let attempt = Uuid::new_v4().to_string();
     tx.execute("INSERT INTO submission_attempts(attempt,version,uid,started,result) VALUES(?,?,?,?,'unknown')",params![attempt,version,saved["uid"].as_str(),now()])?;
     let request_hash = account::login_data::request(&args, &session.login_digest)?;
@@ -559,7 +669,7 @@ pub fn publish(
     ensure!(tx.execute("UPDATE cut_progress SET phase='submitting' WHERE member_id=? AND live_id=? AND phase='review' AND version=?",params![member,live,version])?==1,"进度已变化");
     tx.commit()?;
     reply::put(
-        json!({"status":"unknown","attempt":attempt,"version":version,"uid":saved["uid"],"next":"reconcile_original_account"}),
+        json!({"phase":"submitting","status":"unknown","attempt":attempt,"version":version,"uid":saved["uid"],"next":"reconcile_original_account"}),
     );
     let result = (|| -> Result<String> {
         let out = Command::new(cli)
@@ -586,10 +696,12 @@ pub fn publish(
     })()
     .map_err(|_| anyhow::anyhow!("投稿结果不明，先回查创作中心，禁止重投"))?;
     drop(tmp);
-    reply::put(json!({"bvid":result,"status":"receipt_recorded","next":"verify_receipt"}));
+    reply::put(
+        json!({"phase":"posted","bvid":result,"status":"receipt_recorded","next":"verify_receipt"}),
+    );
     let rejected = audit::after_submit(db, root, &session, &result)?;
     reply::put(
-        json!({"status":"ok","next":if rejected{"rejection_decision"}else{"advance_verified"}}),
+        json!({"status":"ok","phase":if rejected{"rejected"}else{"posted"},"next":if rejected{"rejection_decision"}else{"advance_verified"}}),
     );
     Ok((!rejected).then_some(result))
 }

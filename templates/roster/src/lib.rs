@@ -1,8 +1,9 @@
 //! 建库和更新分开。仅显式选择 --online 才允许从公开名册站读取。
 #[path = "../../../scripts/domain/mod.rs"]
 pub(crate) mod domain;
-mod penlight;
-mod snapshot;
+pub(crate) mod penlight;
+pub(crate) mod snapshot;
+pub(crate) const PALETTE: &str = include_str!("../../../references/palette.csv");
 const _: Option<&str> = option_env!("IDOLCUT_SOURCES");
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags};
@@ -151,7 +152,15 @@ fn summary(db: &Connection) -> Result<bool> {
     Ok(count > 0)
 }
 
-fn import(path: &Path, source: &[String], refresh: bool) -> Result<()> {
+fn import(
+    root: &Path,
+    source: &[String],
+    refresh: Option<bool>,
+    bundled: Option<&[u8]>,
+    removed: &[i64],
+) -> Result<()> {
+    let path = root.join("data/members.sqlite3");
+    let path = path.as_path();
     ensure!(
         !path.is_symlink() && !path.parent().context("数据库目录无效")?.is_symlink(),
         "名册路径含符号链接，未写入"
@@ -161,14 +170,19 @@ fn import(path: &Path, source: &[String], refresh: bool) -> Result<()> {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         populated = summary(&db).context("请核实现有名册，程序不会覆盖原库")?;
     }
-    if populated && !refresh {
-        println!("沿用已有名册，未发起请求或替换数据。需要更新时请使用 refresh 加来源参数");
-        return Ok(());
-    }
-    ensure!(populated || !refresh, "尚未建库，请先执行 members init");
+    let refresh = match domain::roster_action(populated, refresh.unwrap_or(populated)) {
+        domain::RosterAction::Reuse => {
+            println!("沿用已有名册，未发起请求或替换数据。需要更新时请使用 refresh 加来源参数");
+            return Ok(());
+        }
+        domain::RosterAction::Initialize => false,
+        domain::RosterAction::Refresh => true,
+        domain::RosterAction::Reject => bail!("尚未建库，请先执行 members init"),
+    };
     let input = match source {
+        [] if let Some(bytes) = bundled => decode(bytes)?,
         [] => decode(
-            &fs::read("live/resources/members.json")
+            &fs::read(root.join("live/resources/members.json"))
                 .context("缺少项目快照，请选择 init --online 或 init --from 完整名册.json")?,
         )?,
         [flag] if flag == "--online" => decode(&online(refresh)?)?,
@@ -183,7 +197,7 @@ fn import(path: &Path, source: &[String], refresh: bool) -> Result<()> {
     } else {
         Connection::open(path)?
     };
-    snapshot::store(&mut db, date, &rows, !refresh, &[])?;
+    snapshot::store(&mut db, date, &rows, !refresh, removed)?;
     if refresh {
         println!("已更新成员名册，共 {} 条", rows.len());
     } else {
@@ -207,21 +221,14 @@ fn color_description(id: Option<i64>) -> Result<String> {
     let Some(hex) = value else {
         return Ok("应援色 未设置".into());
     };
-    let linked = Path::new(".tools/snh48-live-cut/references/palette.csv");
-    let table = fs::read_to_string(if linked.is_file() {
-        linked
-    } else {
-        Path::new("tools/roster/palette.csv")
-    })
-    .context("请从技能 references 目录补齐 palette.csv")?;
-    Ok(match penlight::primary_id(&table, &hex) {
+    Ok(match penlight::ordered(&db, id.unwrap(), &hex)? {
         Ok(_) => format!("应援色 {hex}"),
         Err(notice) => notice.into(),
     })
 }
-fn find(path: &Path, name: &str) -> Result<bool> {
+fn find(path: &Path, name: &str, require_unique: bool) -> Result<bool> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let mut query = db.prepare("SELECT owner_name,group_name,team,id,is_in_group FROM members WHERE owner_name=? ORDER BY source_row")?;
+    let mut query = db.prepare("SELECT owner_name,group_name,team,id,is_in_group FROM members WHERE owner_name=? ORDER BY is_in_group DESC,source_row")?;
     let mut rows = query.query([name.trim()])?;
     let mut found = vec![];
     while let Some(row) = rows.next()? {
@@ -248,28 +255,68 @@ fn find(path: &Path, name: &str) -> Result<bool> {
     if found.is_empty() {
         return Ok(false);
     }
+    if !require_unique {
+        println!("共 {} 条记录", found.len());
+        return Ok(true);
+    }
     ensure!(found.len() == 1, "存在同名成员，需按团体或队伍消歧");
     ensure!(found[0].is_some_and(|v| v > 0), "成员缺少稳定 ID，无法绑定");
     Ok(true)
 }
 
+#[allow(dead_code)]
 pub fn run(root: &Path, args: &[String]) -> Result<()> {
+    run_with(root, args, None)
+}
+
+pub fn run_with(root: &Path, args: &[String], bundled: Option<&[u8]>) -> Result<()> {
     let path = root.join("data/members.sqlite3");
     match args {
-        [action, rest @ ..] if action == "init" => import(&path, rest, false),
-        [action, rest @ ..] if action == "refresh" => import(&path, rest, true),
+        [action, rest @ ..] if action == "init" => import(root, rest, Some(false), bundled, &[]),
+        [action, rest @ ..] if action == "refresh" => import(root, rest, Some(true), bundled, &[]),
+        [action, file, rest @ ..] if action == "import" => {
+            let (refresh, removed) = match rest {
+                [] => (None, Vec::new()),
+                [flag, ids] if flag == "--allow-removed" => (
+                    Some(true),
+                    ids.split(',')
+                        .map(str::parse)
+                        .collect::<Result<Vec<i64>, _>>()?,
+                ),
+                _ => bail!(
+                    "用法为 members import 完整快照.json [--allow-removed 已确认移除的ID列表]"
+                ),
+            };
+            import(
+                root,
+                &["--from".into(), file.clone()],
+                refresh,
+                bundled,
+                &removed,
+            )
+        }
+        [action] if action == "sync" => {
+            if !yaya_cache_path()?.try_exists()? {
+                println!("没有可用的牙牙消息缓存，未执行更新，使用本地名册。");
+                return import(root, &[], Some(false), bundled, &[]);
+            }
+            import(root, &["--yaya-cache".into()], None, bundled, &[])
+        }
         [action, name, source @ ..] if action == "find" => {
             ensure!(!name.trim().is_empty(), "请输入姓名");
-            if find(&path, name)? {
+            if find(&path, name, bundled.is_none())? {
                 return Ok(());
             }
             ensure!(!source.is_empty(), "名册未匹配，需核实姓名或名册日期");
-            import(&path, source, true)?;
-            ensure!(find(&path, name)?, "更新后仍未匹配，请核实姓名");
+            import(root, source, Some(true), bundled, &[])?;
+            ensure!(
+                find(&path, name, bundled.is_none())?,
+                "更新后仍未匹配，请核实姓名"
+            );
             Ok(())
         }
         _ => bail!(
-            "用法为 init、refresh 或 find 姓名，均可指定 --online、--from 完整名册.json 或 --yaya-cache"
+            "用法为 init、refresh、find 姓名（可指定 --online、--from 完整名册.json 或 --yaya-cache）、import 完整名册.json 或 sync"
         ),
     }
 }

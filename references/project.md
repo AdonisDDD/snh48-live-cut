@@ -24,7 +24,7 @@ sh "$SKILL_DIR/scripts/install" --onboard
 
 > 请在本机打开工作目录里的「Setup.command」，隐藏输入自己的直播 Token，再按提示扫码登录 B 站（`y` 单个，`m` 多个）。已有非空凭据会跳过，暂不配置可回车。请勿发送 Token、Cookie 或二维码。
 >
-> 请一次说明成员姓名，可多位。指定每位成员使用哪个 B 站账号，确认版权（自制或转载）、实际转载来源和创作声明（含 AI 生成内容或无需标注）。在本机弹出的 24 色色卡里点选应援色。暂不确定的项目可以稍后补。固定投娱乐区，按“成员姓名直播切片”查找合集。
+> 请一次说明成员姓名，可多位。新成员默认逐条复核，想整场直发可指明成员。指定每位成员使用哪个 B 站账号，确认版权（自制或转载）、实际转载来源和创作声明（含 AI 生成内容或无需标注）。在本机弹出的 24 色色卡里点选应援色。暂不确定的项目可以稍后补。固定投娱乐区，按“成员姓名直播切片”查找合集。
 >
 > 示例回复为“本机已完成，示例甲用第一个账号，示例乙用第二个账号。自制，含 AI 生成内容。” 多账号时先展示本机账号列表，按明确指认绑定，禁止根据扫码顺序猜测。
 
@@ -33,10 +33,10 @@ sh "$SKILL_DIR/scripts/install" --onboard
 
 ### 一次保存并回读
 
-1. 用 `./idolcut members find 姓名` 核实身份和主色，缺人时按[更新名册](roster.md#更新名册)补查一次。新成员用 `./idolcut member 姓名或ID` 打开 24 色色卡，仅接受用户点选。主色在前，辅色按顺序保存。已设置的成员用 `./idolcut use 成员ID` 切换。用 `./idolcut account list` 列出 UID，按明确对应关系执行 `./idolcut account bind 成员ID UID`，用 `./idolcut profile` 回读每位成员的完整色序和账号，最后切回任务成员。未绑定可以先剪，不能投稿。
+1. 用 `./idolcut members find 姓名` 核实身份和主色，缺人时按[更新名册](roster.md#更新名册)补查一次。按[成员与点色](roster.md#成员与点色)精确匹配用户指定的色名或打开色卡点选。用 `./idolcut use 成员ID` 切换。用 `./idolcut account list` 列出 UID，按明确对应关系执行 `./idolcut account bind 成员ID UID`，用 [成员设置](roster.md#成员设置) 按 ID 回读每位成员的模式、完整色序和账号，最后核对任务成员。未绑定可以先剪，不能投稿。
 
 2. 将用户确认的默认值写入项目 `biliup.json`，保留无关设置。只支持公开投稿。发现旧配置启用「仅自己可见」时，按[投稿说明](publishing.md)保留原设置并停止投稿。自制为 `copyright=1` 且 `source` 留空，转载为 `copyright=2` 并填写真实来源。`statement` 为 `含AI生成内容` 或 `无需标注`。未确认的版权或声明保留待填，不根据示例推断。不同稿件来源或声明有变化时按实际核对。固定娱乐区，`tid=137` 且 `human_type2=1002`，账号及合集在实际投稿任务时回读，用户无需填 ID。
-3. 执行 `./idolcut submit --check-config` 和 `./idolcut setup` 核对保存结果，不输出凭据。汇总已就绪、待补项和未在线验证项。文件存在只能确认已保存，凭据有效性在用户实际授权的任务里验证。没有任务时到此结束，有剪辑任务则按原范围继续。以后仅补确实缺失、失效或变动的事项，不重复整套配置。每条成片仍需独立复核。
+3. 执行 `./idolcut submit --check-config` 和 `./idolcut setup` 核对保存结果，不输出凭据。汇总已就绪、待补项和未在线验证项。文件存在只能确认已保存，凭据有效性在用户实际授权的任务里验证。没有任务时到此结束，有剪辑任务则按原范围继续。以后仅补确实缺失、失效或变动的事项，不重复整套配置。默认逐条复核。用户指定模式时执行 `./idolcut settings 姓名或ID serial` 或 `direct`，回读模式与成员身份。
 
 ## 1. 检查和初始化
 
@@ -52,9 +52,10 @@ sh "$SKILL_DIR/scripts/install" --build
 安装器保留已有 `.gitignore` 内容，补上 Config、Designs、data、Source、Export、.tmp、.tools、biliup.json 和 live/resources 的本地规则。Git 工作区内用 `git check-ignore` 与 `git ls-files` 核实待创建路径及已有文件。发现已跟踪的本地资料时，说明风险，暂停相关写入。不得擅自取消跟踪或改历史。只有处理完成且复查通过才继续配置。凭据若曾公开，应由持有人更换。
 
 - 保留技能安装目录。项目用 `.tools/snh48-live-cut` 链接引用技能里的 Rust 剪辑、状态和渲染模块，工作流和转录均由 Rust 实现。项目入口按源码变更重编 Rust。安装目录移动后从新位置执行下方升级命令。
-- 随包准备项目入口、名册工具、成员选择和配色、素材登记、状态库、转录程序、直播与电台通用渲染器、逐条复核和恢复、B 站脚本与配置示例。命令和方案见[生成项目的使用说明](../templates/project/README.md)。用户的专属设计、名册、模型、账号、凭据和实际配置只留在本机。
+- 随包准备项目入口、名册工具、成员选择和配色、素材登记、状态库、转录程序、直播与电台通用渲染器、逐条复核、整场直发和恢复、B 站脚本与配置示例。命令和方案见[生成项目的使用说明](../templates/project/README.md)。用户的专属设计、名册、模型、账号、凭据和实际配置只留在本机。
 - 按[名册指南](roster.md)建库并核实成员。完整配置或任务需要查清单或下载时，先检查相应入口是否已实现。发现 `IDOLCUT_REPLAY_NOT_CONFIGURED` 或缺少实现时，立即按[回放接入指南](replay.md)查牙牙 GitHub 中的 URL 和请求实现，直接在本项目编写、测试两个 Rust 命令。不要让用户提供接口、源码、原项目、直播 ID 或另装下载器。仅本地制作无需建立联网获取能力。
-- `./idolcut setup` 是全量诊断，缺少无关配置不能中断当次任务。没有可处理的回放时，在清单结论处结束。只查清单不要求登录 B 站或下载模型。
+- `./idolcut setup` 做全量诊断。只做一项时用 `./idolcut setup --for local --json` 检查本地剪辑，或将 local 换为 replay、transcribe、publish、season。按 `readiness` 和 `missing` 补当前任务所需条件。只查清单无需投稿登录及转录模型，没有可处理的回放时在清单结论处结束。
+- 添加成员和点色后，用 `./idolcut use 成员ID` 选中本次主播。开发者可查阅[离线测试及证明边界](verification.md)。
 
 ### 本地数据库
 
@@ -64,10 +65,18 @@ sh "$SKILL_DIR/scripts/install" --build
 | --- | --- |
 | `support_colors.sqlite3` | 构建后创建。按成员 ID 保存应援色 |
 | `designs.sqlite3` | 构建后创建。按成员、类型和名称保存创意及默认选择 |
-| `recordings.sqlite3` | 构建后创建。保留素材状态、去重和逐条复核进度 |
+| `recordings.sqlite3` | 构建后创建。保留成员模式、制作偏好、合集参考、账号绑定、素材状态、去重和复核进度 |
 | `members.sqlite3` | 有有效名册时创建。没有名册则显示待导入，按[名册指南](roster.md)获取，不能据此报告成员不存在 |
 
 优先用项目的 `./idolcut members init` 加对应来源参数。成功后自动再检查各库。若独立使用 `roster` 取得名册，回到完整项目后执行 `./idolcut db init`。已有版本缺少 `db init` 或 `design` 时，由 Codex 对照随包项目整合 `designs.rs`、成员资料、初始化、CLI 和渲染入口，保留本地回放实现、已注册画面和用户数据。数据库准备不依赖直播凭据或 B 站登录。
+
+## 共享代码和项目适配
+
+命令入口、成员设置、状态机、媒体校验和测试在技能的 [Rust 模块](../templates/project/live/src/common.rs) 中维护。独立名册工具和主程序共用[名册实现](../templates/roster/src/lib.rs)及色卡，判断规则与 Verus 契约见[领域函数](../scripts/domain/mod.rs)。通用变更直接改技能源文件，工作目录按引用重编。不要在项目里再复制一份通用模块、建表语句或使用手册。
+
+安装器在 `live/src/` 只展开[接入入口](../templates/project/live/src/main.rs)和[未接入的回放模板](../templates/project/live/src/replay.rs)。保留入口对 `reply.rs` 和 `common.rs` 的引用。项目按需接入[回放与下载](replay.md)、专用命令 `extension`、场景和离线名册。`BUNDLED` 可引用项目自己的精简快照，保持 `None` 则从项目已有数据库或指定来源建库。真实资料只留在工作目录。
+
+升级旧项目时先检查本地修改。将旧入口中的回放、专用模块和路径设置合入新入口。旧 `members.rs`、`media.rs`、`setup.rs` 的未修改副本由安装器按摘要撤下，有改动时先核实并迁移定制，不能直接覆盖。不要把已失效的旧模块声明带回新入口。
 
 ## 升级已有项目
 
@@ -100,4 +109,4 @@ sh "$SKILL_DIR/scripts/install" --bili --online
 .tools/biliup season --help
 ```
 
-该步骤使用 [biliup v1.3.8 发布包](https://github.com/biliup/biliup/releases/tag/v1.3.8)，核对官方摘要后提取工具与声明。支持 Apple Silicon macOS 和对应的常规 Linux 发行包，其他系统按上游实际支持情况核查。仅管理合集无需构建上传器。完整配置或需要投稿且缺少上传器时，直接用[内置的网页投稿源码](../scripts/uploader/ORIGIN.md)执行 `sh uploader/build.sh --offline`，缺通用 Rust 依赖且获准联网时才去掉 `--offline`。不要重新获取 biliup 源码。上传器只读取本机网页 Cookie，实际任务先用账号工具检查当前账号，登录失效时由用户在本机重新登录。登录、回读合集、预览、唯一提交入口和核验见[项目说明](../templates/project/README.md)及[账号与合集规则](publishing.md)。安装、编译和登录都不表示允许投稿。
+该步骤使用 [biliup v1.3.8 发布包](https://github.com/biliup/biliup/releases/tag/v1.3.8)，核对官方摘要后提取工具与声明。支持 Apple Silicon macOS 和对应的常规 Linux 发行包，其他系统按上游实际支持情况核查。仅管理合集无需构建上传器。完整配置或需要投稿且缺少上传器时，直接用[内置的网页投稿源码](../scripts/uploader/ORIGIN.md)执行 `sh uploader/build.sh --offline`，缺通用 Rust 依赖且获准联网时才去掉 `--offline`。不要重新获取 biliup 源码。上传器只读取本机网页 Cookie，实际任务先用账号工具检查当前账号，登录失效时由用户在本机重新登录。登录、回读合集、预览、两种模式的投稿入口和核验见[项目说明](../templates/project/README.md)及[账号与合集规则](publishing.md)。安装、编译和登录都不表示允许投稿。

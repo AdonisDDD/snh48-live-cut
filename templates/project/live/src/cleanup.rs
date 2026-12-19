@@ -19,7 +19,12 @@ struct Decision {
     posted: bool,
 }
 fn decisions(job: Job, batch: &str) -> Result<HashMap<String, Decision>> {
-    let mut stmt=job.db.prepare("SELECT c.clip_id,c.state,d.action,d.replacement,p.zone_ok,p.statement_ok,p.season_ok,p.state AS moderation,p.public_ok,p.error IS NOT NULL AS failed,p.version IS NOT NULL AS has_post FROM candidates c LEFT JOIN posts p USING(clip_id) LEFT JOIN rejection_decisions d ON d.version=p.version WHERE c.batch=? AND c.member_id=? AND c.live_id=?")?;
+    let mut stmt=job.db.prepare(
+        "SELECT c.clip_id,c.state,d.action,d.replacement,p.zone_ok,p.statement_ok,p.season_ok,
+         p.state AS moderation,p.public_ok,p.error IS NOT NULL AS failed,p.version IS NOT NULL AS has_post
+         FROM candidates c LEFT JOIN posts p USING(clip_id)
+         LEFT JOIN rejection_decisions d ON d.version=p.version
+         WHERE c.batch=? AND c.member_id=? AND c.live_id=?")?;
     let rows = stmt.query_map(params![batch, job.member, job.live], |r| {
         let state: String = r.get(1)?;
         let posted = state == "posted";
@@ -133,7 +138,24 @@ fn remove(
     // A second directory entry makes this user's shared file ineligible. Keep
     // the strict identity check for every file that can actually be removed.
     let linked = present && path.symlink_metadata()?.nlink() > 1;
-    let shared = shared || linked;
+    let mut local_dependency = false;
+    if matches!(f.role.as_str(), "source" | "transcript") {
+        for t in ledger::rows(
+            db,
+            "SELECT state FROM local_tasks WHERE member_id=? AND live_id=?",
+            params![member, live],
+        )? {
+            let state: Value = serde_json::from_str(t["state"].as_str().context("本地任务异常")?)?;
+            for row in state["items"].as_array().context("缺少本地任务条目")? {
+                local_dependency |= domain::dependency(
+                    state["closed"] == true,
+                    row["status"] == "done",
+                    row["reviewed"] == true,
+                );
+            }
+        }
+    }
+    let shared = shared || linked || local_dependency;
     let unchanged = !present || (!linked && identity(&path)? == f.identity);
     let ready = |apply| domain::removable(policy, settled, owned, shared, unchanged, apply);
     reply::append(
@@ -377,6 +399,11 @@ pub fn preview_id(db: &Connection, root: &Path, member: i64, batch: &str) -> Res
         "SELECT c.clip_id,c.state,p.version,p.public_ok,p.zone_ok,p.season_ok,p.statement_ok,p.error,p.state AS moderation,d.action,d.replacement FROM candidates c LEFT JOIN posts p USING(clip_id) LEFT JOIN rejection_decisions d ON d.version=p.version WHERE c.batch=? ORDER BY c.clip_id",
         "SELECT d.* FROM dependencies d JOIN batch_jobs j USING(batch,live_id,member_id) WHERE j.closed=0 AND d.path IN (SELECT path FROM generated_files WHERE batch=?) ORDER BY d.batch,d.live_id,d.path",
         "SELECT m.* FROM manual_sources m WHERE m.live_id IN (SELECT live_id FROM batch_jobs WHERE batch=?) ORDER BY m.live_id",
+        "SELECT t.* FROM local_tasks t JOIN batch_jobs j USING(member_id,live_id) WHERE j.batch=? ORDER BY t.folder",
+        "SELECT * FROM deletion_intents WHERE batch=? ORDER BY path",
+        "SELECT t.* FROM transcripts t JOIN batch_jobs j USING(member_id,live_id) WHERE j.batch=? ORDER BY t.path",
+        "SELECT live_id,filename,source_path FROM recordings WHERE filename IN (SELECT substr(path,8) FROM generated_files WHERE batch=?1 AND role='source') OR source_path IN (SELECT path FROM generated_files WHERE batch=?1) ORDER BY live_id",
+        "SELECT v.version,v.folder,c.clip_id FROM render_versions v JOIN candidates c USING(clip_id) WHERE c.batch=? ORDER BY v.version",
     ] {
         state.push(json!(ledger::rows(db, sql, [batch])?));
     }

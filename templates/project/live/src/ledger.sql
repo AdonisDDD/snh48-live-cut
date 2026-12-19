@@ -1,4 +1,26 @@
 -- 业务主键始终为成员和场次。媒体摘要仅用于同一待审版本的完整性检查。
+CREATE TABLE IF NOT EXISTS settings_migration(legacy INTEGER PRIMARY KEY CHECK(legacy=1));
+-- owner 0 is global. Positive owners are stable member IDs.
+CREATE TABLE IF NOT EXISTS keyword_rules(
+ owner INTEGER NOT NULL CHECK(owner>=0),term TEXT NOT NULL CHECK(length(term)>0),
+ rule TEXT NOT NULL CHECK(json_valid(rule) AND json_type(rule)='object'),
+ PRIMARY KEY(owner,term));
+CREATE TABLE IF NOT EXISTS keyword_reviews(
+ member_id INTEGER NOT NULL,live_id TEXT NOT NULL,basis TEXT NOT NULL,
+ verdict TEXT NOT NULL CHECK(verdict IN ('related','unrelated','uncertain')),
+ topics TEXT NOT NULL CHECK(json_valid(topics) AND json_type(topics)='array'),
+ reason TEXT NOT NULL CHECK(length(trim(reason))>0),
+ PRIMARY KEY(member_id,live_id,basis));
+CREATE TABLE IF NOT EXISTS topic_evidence(
+ member_id INTEGER NOT NULL,live_id TEXT NOT NULL,basis TEXT NOT NULL,evidence TEXT NOT NULL,
+ PRIMARY KEY(member_id,live_id,basis));
+CREATE TABLE IF NOT EXISTS keyword_sources(
+ member_id INTEGER NOT NULL,live_id TEXT NOT NULL,source_digest TEXT NOT NULL,cache_key TEXT NOT NULL,
+ PRIMARY KEY(member_id,live_id));
+CREATE TABLE IF NOT EXISTS member_settings(
+ member_id INTEGER PRIMARY KEY CHECK(member_id>0),
+ mode TEXT NOT NULL DEFAULT 'serial' CHECK(mode IN ('serial','direct')),
+ preferences TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(preferences) AND json_type(preferences)='object'));
 CREATE TABLE IF NOT EXISTS member_accounts(
  member_id INTEGER PRIMARY KEY, uid TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS batch_jobs(
@@ -7,6 +29,10 @@ CREATE TABLE IF NOT EXISTS batch_jobs(
  closed INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL,
  PRIMARY KEY(batch,member_id,live_id));
 CREATE UNIQUE INDEX IF NOT EXISTS active_job ON batch_jobs(member_id,live_id) WHERE closed=0;
+CREATE TABLE IF NOT EXISTS direct_scopes(
+ batch TEXT NOT NULL, member_id INTEGER NOT NULL, live_id TEXT NOT NULL,
+ scope TEXT NOT NULL, PRIMARY KEY(batch,member_id,live_id),
+ FOREIGN KEY(batch,member_id,live_id) REFERENCES batch_jobs(batch,member_id,live_id));
 CREATE TABLE IF NOT EXISTS candidates(
  clip_id TEXT PRIMARY KEY, batch TEXT NOT NULL, member_id INTEGER NOT NULL, live_id TEXT NOT NULL,
  position INTEGER, signature TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'waiting'
@@ -30,6 +56,11 @@ CREATE TABLE IF NOT EXISTS rejection_decisions(
  version TEXT PRIMARY KEY REFERENCES posts(version),
  action TEXT NOT NULL CHECK(action IN ('revise','abandon')),
  replacement TEXT UNIQUE REFERENCES candidates(clip_id));
+CREATE TABLE IF NOT EXISTS local_tasks(
+ folder TEXT PRIMARY KEY,member_id INTEGER NOT NULL,live_id TEXT NOT NULL,revision TEXT NOT NULL,state TEXT NOT NULL,
+ UNIQUE(member_id,live_id,revision));
+CREATE TABLE IF NOT EXISTS review_files(
+ path TEXT PRIMARY KEY,task TEXT NOT NULL,identity TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS local_exports(
  member_id INTEGER NOT NULL, live_id TEXT NOT NULL, folder TEXT NOT NULL,
  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(member_id,live_id,folder));
@@ -42,6 +73,8 @@ CREATE TABLE IF NOT EXISTS dependencies(
  PRIMARY KEY(batch,member_id,live_id,path));
 CREATE TABLE IF NOT EXISTS account_queries(uid TEXT PRIMARY KEY, checked INTEGER NOT NULL);
 
+CREATE TABLE IF NOT EXISTS render_cast(
+ version TEXT PRIMARY KEY REFERENCES render_versions(version), digest TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS output_receipts(
  version TEXT PRIMARY KEY REFERENCES render_versions(version), member_id INTEGER NOT NULL,
  live_id TEXT NOT NULL, folder TEXT NOT NULL, evidence TEXT NOT NULL);

@@ -12,6 +12,9 @@ pub fn start(args: &[String]) {
             || matches!(
                 action.as_str(),
                 "setup"
+                    | "preview"
+                    | "settings"
+                    | "workflow"
                     | "member"
                     | "use"
                     | "color"
@@ -59,7 +62,6 @@ pub fn append(key: &str, value: Value) {
 }
 pub fn finish(ok: bool) -> i32 {
     let mut out = RESPONSE.get().unwrap().lock().unwrap();
-    let mut code = 0;
     if !ok {
         if out["status"] == "ok" {
             out["status"] = json!("blocked");
@@ -70,14 +72,16 @@ pub fn finish(ok: bool) -> i32 {
         if out["next"] == "none" {
             out["next"] = json!("check_inputs");
         }
-        code = match out["status"].as_str() {
-            Some("unknown") => 3,
-            Some("needs_input" | "needs_authorization") => 2,
-            _ => 1,
-        };
     }
     std::println!("{out}");
-    code
+    crate::domain::exit_code(
+        ok,
+        out["status"] == "unknown",
+        matches!(
+            out["status"].as_str(),
+            Some("needs_input" | "needs_authorization")
+        ),
+    )
 }
 macro_rules! println {($($t:tt)*)=>{if !$crate::reply::enabled(){std::println!($($t)*)}}}
 macro_rules! print {($($t:tt)*)=>{if !$crate::reply::enabled(){std::print!($($t)*)}}}

@@ -16,6 +16,23 @@ fn present(path: &Path) -> Result<bool> {
     ledger::identity(path)?;
     Ok(path.metadata()?.len() > 0)
 }
+pub(crate) fn credential(value: &str) -> Result<&str> {
+    ensure!(
+        domain::credential_text(value.as_bytes()),
+        "凭据应为不含空格的单行文本"
+    );
+    Ok(value)
+}
+
+#[test]
+fn inputs() {
+    assert_eq!(credential("test").unwrap(), "test");
+    assert!(credential("a\nb").is_err());
+    assert!(credential("").is_err());
+    assert!(credential(" ").is_err());
+    assert!(component("../a").is_err());
+}
+
 fn token(root: &Path) -> Result<()> {
     let path = safe(root, TOKEN)?;
     if root.ancestors().any(|d| d.join(".git").exists()) {
@@ -57,10 +74,7 @@ fn token(root: &Path) -> Result<()> {
         println!("已跳过直播凭据。");
         return Ok(());
     }
-    ensure!(
-        value.bytes().all(|c| c.is_ascii_graphic()),
-        "凭据应为不含空格的单行文本"
-    );
+    credential(&value)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     writeln!(file, "{value}")?;
     file.as_file().sync_all()?;

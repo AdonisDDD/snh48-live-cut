@@ -239,47 +239,47 @@ fn post(db: &Connection, id: &str) -> Result<Value> {
         .context("未找到该稿件")
 }
 pub fn add(db: &Connection, root: &Path, id: &str, t: &str) -> Result<()> {
-    let p = post(db, id)?;
+    target(t)?;
+    let mut p = post(db, id)?;
     ensure!(
-        p["error"].is_null()
-            && p["zone_ok"] == 1
-            && p["statement_ok"] == 1
-            && (p["state"] == "public" || p["state"] == "pending"),
-        "先核实稿件身份、标题、分区、声明和状态"
-    );
-    let owner = p["uid"].as_str().context("缺少 UID")?;
-    let s = Session::open(owner)?;
-    let aid = number(&p["aid"]);
-    let a = creator(&s, &aid)?;
-    matches(&a, id, &aid, owner, &p["title"])?;
-    let saved: Value = serde_json::from_str(p["snapshot"].as_str().context("缺少锁定信息")?)?;
-    let status = state(&a);
-    let public = if status == "public" {
-        let v = view(id, owner)?;
-        ensure!(number(&v["aid"]) == aid, "公开回执不符");
-        Some(v)
-    } else {
-        None
-    };
-    let (zone, statement) = inspect(&a, &saved["config"], public.as_ref());
-    let same =
-        saved["version"] == p["version"] && saved["uid"] == owner && saved["title"] == p["title"];
-    if !domain::collection_action(
-        same,
-        status == "pending",
-        status == "public",
-        public.is_some(),
-        zone,
-        statement == Some(true),
         p["target"].is_null() || p["target"] == t,
-    ) {
-        db.execute(
-            "UPDATE posts SET error='补入前状态或身份已变化，需回查',public_ok=0 WHERE bvid=?",
-            [id],
-        )?;
-        bail!("稿件信息已变化，禁止添加，请用 audit 核实")
-    }
-    join(db, root, &s, &p, t, &a, true)?;
+        "禁止自动移动合集"
+    );
+    p["target"] = json!(t);
+    p["season_ok"] = json!(0);
+    let owner = p["uid"].as_str().context("缺少 UID")?;
+    let rejected = record_error(
+        db,
+        id,
+        Session::open(owner).and_then(|s| check(db, root, &s, &p, None, true)),
+    )?;
+    ensure!(!rejected, "已退稿，不补入合集");
+    Ok(())
+}
+
+pub fn recover(db: &Connection, root: &Path, id: &str, aid: &str) -> Result<()> {
+    uid(aid)?;
+    let mut p = post(db, id)?;
+    ensure!(p["aid"].is_null(), "已有 AV 号，禁止改写");
+    let owner = p["uid"].as_str().context("缺少原账号")?.to_owned();
+    let s = Session::open(&owner)?;
+    let a = creator(&s, aid)?;
+    matches(&a, id, aid, &owner, &p["title"])?;
+    let saved: Value = serde_json::from_str(p["snapshot"].as_str().context("缺少原锁定信息")?)?;
+    ensure!(
+        domain::recover_aid(
+            p["version"] == saved["version"],
+            !p["aid"].is_null(),
+            a["bvid"] == id,
+            saved["uid"] == owner,
+            saved["title"] == a["title"],
+            number(&a["aid"]) == aid
+        ),
+        "回执身份冲突"
+    );
+    p["aid"] = json!(aid);
+    record_error(db, id, check(db, root, &s, &p, None, false))?;
+    reply::put(json!({"bvid":id,"aid":aid,"next":"queue"}));
     Ok(())
 }
 fn check(
@@ -310,11 +310,7 @@ fn check(
     matches(&a, id, &aid, owner, &p["title"])?;
     let empty = Value::Null;
     let summary = summary.unwrap_or(&empty);
-    let info = if a["state_desc"].as_str().is_none_or(str::is_empty) {
-        summary
-    } else {
-        &a
-    };
+    let info = &a;
     let verdict = state(info);
     let public = if verdict == "public" {
         let v = view(id, owner)?;
@@ -324,6 +320,15 @@ fn check(
         None
     };
     let (zone, statement) = inspect(&a, &saved["config"], public.as_ref());
+    let (visible, rejected, pending) = domain::audit_result(
+        saved["uid"] == owner && saved["title"] == a["title"],
+        verdict == "pending",
+        verdict == "public",
+        verdict == "rejected",
+        public.is_some(),
+        zone,
+        statement == Some(true),
+    );
     let reason = a["reject_reason"]
         .as_str()
         .or(summary["reject_reason"].as_str())
@@ -335,8 +340,8 @@ fn check(
         _ => None,
     };
     let tx = db.unchecked_transaction()?;
-    tx.execute("UPDATE posts SET aid=?,zone_ok=?,statement_ok=?,state=?,description=?,reason=?,last_check=?,public_ok=?,error=? WHERE bvid=?",params![aid,zone,statement,verdict,info["state_desc"].as_str(),reason,now(),public.is_some(),error,id])?;
-    if verdict == "rejected" {
+    tx.execute("UPDATE posts SET aid=?,zone_ok=?,statement_ok=?,state=?,description=?,reason=?,last_check=?,public_ok=?,error=? WHERE bvid=?",params![aid,zone,statement,verdict,info["state_desc"].as_str(),reason,now(),visible,error,id])?;
+    if rejected {
         rejection::defer(&tx, id)?;
         tx.commit()?;
         println!(
@@ -356,10 +361,27 @@ fn check(
         bail!(error)
     }
     if let Some(t) = target {
+        ensure!(
+            domain::collection_action(
+                saved["uid"] == owner,
+                pending,
+                verdict == "public",
+                visible,
+                zone,
+                statement == Some(true),
+                saved["target"] == "standalone"
+                    || saved["target"] == "awaiting-season"
+                    || saved["target"] == t
+            ),
+            "禁止变更原合集"
+        );
         join(db, root, s, p, t, &a, add)?;
     }
-    if saved["target"]=="awaiting-season" && p["target"].is_null()
+    if domain::remind(saved["target"]=="awaiting-season",!p["target"].is_null(),pending||visible,
+        !ledger::exists(db,"SELECT 1 FROM season_reminders r JOIN candidates c USING(member_id,batch)
+          WHERE c.clip_id=? AND r.uid=?",params![p["clip_id"].as_str(),owner])?)
        && db.execute("INSERT OR IGNORE INTO season_reminders SELECT p.uid,p.member_id,c.batch,p.bvid FROM posts p JOIN candidates c USING(clip_id) WHERE p.bvid=?",[id])?==1{
+        reply::append("season_reminders",json!({"bvid":id,"uid":owner,"member_id":p["member_id"],"next":"create_season"}));
         println!("本批首条核验完成 {id}，请在创作中心建好合集后告知，可继续制作");
     }
     println!(
@@ -371,7 +393,7 @@ fn check(
 fn record_error(db: &Connection, id: &str, result: Result<bool>) -> Result<bool> {
     if result.is_err() {
         db.execute(
-            "UPDATE posts SET last_check=?,error=coalesce(error,'本次回查未确认') WHERE bvid=?",
+            "UPDATE posts SET public_ok=0,last_check=?,error=coalesce(error,'本次回查未确认') WHERE bvid=?",
             params![now(), id],
         )?;
     }
@@ -470,7 +492,10 @@ pub fn pending(
             Err(e) => {
                 for p in group {
                     let bv = p["bvid"].as_str().context("缺少稿号")?;
-                    db.execute("UPDATE posts SET error='原账号查询失败' WHERE bvid=?", [bv])?;
+                    db.execute(
+                        "UPDATE posts SET public_ok=0,error='原账号查询失败' WHERE bvid=?",
+                        [bv],
+                    )?;
                     reply::append(
                         "results",
                         json!({"bvid":bv,"uid":owner,"outcome":"unknown","next":"check_original_account"}),
@@ -537,6 +562,23 @@ pub fn fill(db: &Connection, root: &Path, member: i64, batch: &str, t: &str) -> 
     let owners: HashSet<_> = entries.iter().map(|v| v["uid"].as_str()).collect();
     ensure!(owners.len() <= 1, "涉及多个原账号，请分别核实原稿");
     for entry in &entries {
+        let saved: Value =
+            serde_json::from_str(entry["snapshot"].as_str().context("缺少锁定范围")?)?;
+        ensure!(
+            domain::fill_scope(
+                entry["uid"] == saved["uid"],
+                entry["member_id"] == member,
+                ledger::exists(
+                    db,
+                    "SELECT 1 FROM candidates WHERE clip_id=? AND batch=? AND member_id=?",
+                    params![entry["clip_id"].as_str(), batch, member]
+                )?,
+                saved["target"] == "awaiting-season",
+                entry["target"].is_null() || entry["target"] == t,
+                entry["target"] == t && entry["season_ok"] == 1
+            ),
+            "补入范围变化"
+        );
         add(db, root, entry["bvid"].as_str().context("缺少稿号")?, t)?;
     }
     println!("已核实 {} 条待补入稿件", entries.len());

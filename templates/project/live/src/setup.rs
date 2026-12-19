@@ -3,7 +3,8 @@ use super::*;
 
 pub fn databases(root: &Path) -> Result<()> {
     let mut db = designs::open(root)?;
-    if root.join("data/members.sqlite3").try_exists()?
+    if BUNDLED.is_some()
+        || root.join("data/members.sqlite3").try_exists()?
         || root.join("live/resources/members.json").try_exists()?
     {
         let roster = members::local(root)?;
@@ -18,10 +19,21 @@ pub fn databases(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn check(root: &Path) -> Result<()> {
+pub fn check(root: &Path, scope: Option<&str>) -> Result<()> {
+    ensure!(
+        matches!(
+            scope,
+            None | Some("local" | "replay" | "transcribe" | "publish" | "season")
+        ),
+        "请指定 local、replay、transcribe、publish 或 season"
+    );
+    let wants = |task: &str| scope.is_none_or(|s| s == task);
+    let accounts_needed = wants("publish") || wants("season");
     databases(root)?;
     reply::put(json!({"capabilities":[],"missing":[],"credentials_verified":false}));
-    let report = |key: &str, ok: bool| {
+    let mut checks = std::collections::BTreeMap::new();
+    let mut report = |key: &str, ok: bool| {
+        checks.insert(key.to_owned(), ok);
         reply::append("capabilities", json!({"name":key,"ready":ok}));
         if !ok {
             reply::append("missing", json!(key));
@@ -38,8 +50,16 @@ pub fn check(root: &Path) -> Result<()> {
         ("转录模型", root.join(".tools/models/model.int8.onnx")),
         ("词表", root.join(".tools/models/tokens.txt")),
     ];
-    let mut ready = !REPLAY_SOURCE.contains("IDOLCUT_REPLAY_NOT_CONFIGURED");
-    report("replay_adapter", ready);
+    let mut ready = true;
+    if wants("replay") {
+        ready = !REPLAY_SOURCE.contains("IDOLCUT_REPLAY_NOT_CONFIGURED");
+        report("replay_adapter", ready);
+    }
+    let font = wants("local") && render::available_font(root);
+    if wants("local") {
+        report("chinese_font", font);
+        ready &= font;
+    }
     for (program, args) in [
         ("ffmpeg", &["-version"][..]),
         ("ffprobe", &["-version"][..]),
@@ -55,6 +75,16 @@ pub fn check(root: &Path) -> Result<()> {
         ),
         (".tools/biliup", &["--version"][..]),
     ] {
+        let needed = match program {
+            "ffmpeg" | "ffprobe" => wants("local") || wants("transcribe"),
+            ".tools/bin/palette" => scope.is_none(),
+            ".tools/speech/speech" => wants("transcribe"),
+            ".tools/upload" => wants("publish"),
+            _ => wants("season"),
+        };
+        if !needed {
+            continue;
+        }
         let ok = (program != ".tools/upload" || posting::uploader(root).is_ok())
             && (!program.starts_with(".tools/") || ledger::tool(root, program).is_ok())
             && Command::new(program)
@@ -68,10 +98,21 @@ pub fn check(root: &Path) -> Result<()> {
         }
         ready &= ok;
     }
-    if REPLAY_SOURCE.contains("IDOLCUT_REPLAY_NOT_CONFIGURED") {
+    if wants("replay") && REPLAY_SOURCE.contains("IDOLCUT_REPLAY_NOT_CONFIGURED") {
         println!("尚未接入回放，见技能 references/replay.md");
     }
     for (name, path) in required {
+        let needed = match name {
+            "直播 Token" => wants("replay"),
+            "本地成员库" => true,
+            "合集工具" => wants("season"),
+            "投稿工具" => wants("publish"),
+            "色卡工具" => scope.is_none(),
+            _ => wants("transcribe"),
+        };
+        if !needed {
+            continue;
+        }
         let ok = path
             .metadata()
             .is_ok_and(|meta| meta.is_file() && meta.len() > 0);
@@ -86,58 +127,106 @@ pub fn check(root: &Path) -> Result<()> {
         println!("{name}  {}", if ok { "已找到" } else { "缺失或为空" });
         ready &= ok;
     }
-    let accounts = account::directory()?;
-    let owners = account::available()?;
-    let has_login = !owners.is_empty();
-    println!(
-        "B 站登录文件  {}",
-        if has_login {
-            "已找到"
-        } else {
-            "缺失或尚未按 UID 登记"
-        }
-    );
-    if accounts.join("cookies.json").is_file() && !has_login {
-        println!("已有旧登录，可执行 account import-legacy 后绑定");
-    }
-    report("authenticated_profile_present", has_login);
-    ready &= has_login;
-    match profile::current(root) {
-        Ok(member) => {
-            let profile = profile::brief(root, &member)?;
-            if !profile["account_uid"]
-                .as_str()
-                .is_some_and(|uid| owners.iter().any(|id| id == uid))
-            {
-                report("member_binding", false);
-                println!("当前成员尚未绑定可用投稿账号");
-                ready = false;
-            }
-            report("member_palette", profile["color"].is_string());
-            if profile["color"].is_string() {
-                println!("当前成员及应援色已设置");
+    let owners = if accounts_needed {
+        account::available()?
+    } else {
+        vec![]
+    };
+    if accounts_needed {
+        let accounts = account::directory()?;
+        let has_login = !owners.is_empty();
+        println!(
+            "B 站登录文件  {}",
+            if has_login {
+                "已找到"
             } else {
-                println!(
-                    "{}",
-                    profile["color_notice"]
+                "缺失或尚未按 UID 登记"
+            }
+        );
+        if accounts.join("cookies.json").is_file() && !has_login {
+            println!("已有旧登录，可执行 account import-legacy 后绑定");
+        }
+        report("authenticated_profile_present", has_login);
+        ready &= has_login;
+    }
+    if scope != Some("replay") {
+        match profile::current(root) {
+            Ok(member) => {
+                report("current_member", true);
+                let profile = profile::brief(root, &member)?;
+                reply::put(json!({"member_id":profile["member_id"],"mode":profile["mode"]}));
+                println!("当前成员制作模式 {}", profile["mode"]);
+                if accounts_needed {
+                    let bound = profile["account_uid"]
                         .as_str()
-                        .unwrap_or("待确认当前成员的应援色")
-                );
+                        .is_some_and(|uid| owners.iter().any(|id| id == uid));
+                    report("member_binding", bound);
+                    if !bound {
+                        println!("当前成员尚未绑定可用投稿账号");
+                        ready = false;
+                    }
+                }
+                if wants("local") {
+                    report("member_palette", profile["color"].is_string());
+                    if profile["color"].is_string() {
+                        println!("当前成员及应援色已设置");
+                    } else {
+                        println!(
+                            "{}",
+                            profile["color_notice"]
+                                .as_str()
+                                .unwrap_or("待确认当前成员的应援色")
+                        );
+                        ready = false;
+                    }
+                }
+            }
+            Err(_) => {
+                report("current_member", false);
+                println!("待核对首位成员和应援色，提供姓名后点选24色");
                 ready = false;
             }
         }
-        Err(_) => {
-            report("current_member", false);
-            println!("待核对首位成员和应援色，提供姓名后点选24色");
+    }
+    if wants("publish") {
+        let config = posting::preview(root, &["--check-config"]);
+        report("publishing_settings", config.is_ok());
+        if let Err(error) = config {
+            println!("{error}");
+            println!("待核实投稿配置，请检查项目入口和上述提示");
             ready = false;
         }
     }
-    if let Err(error) = posting::preview(root, &["--check-config"]) {
-        report("publishing_settings", false);
-        println!("{error}");
-        println!("待核实投稿配置，请检查项目入口和上述提示");
-        ready = false;
+    let ok = |k: &str| checks.get(k) == Some(&true);
+    let (replay, local, transcribe, publish, season) = domain::readiness(
+        ok("本地成员库"),
+        ok("current_member"),
+        ok("replay_adapter"),
+        ok("直播 Token"),
+        ok("ffmpeg") && ok("ffprobe"),
+        ok("member_palette"),
+        font,
+        ok(".tools/speech/speech") && ok("转录模型") && ok("词表"),
+        ok("member_binding"),
+        ok(".tools/upload"),
+        ok("publishing_settings"),
+        ok(".tools/biliup"),
+    );
+    let mut tasks = json!({});
+    for (task, available) in [
+        ("local", local),
+        ("replay", replay),
+        ("transcribe", transcribe),
+        ("publish", publish),
+        ("season", season),
+    ] {
+        if wants(task) {
+            tasks[task] = json!(available);
+            println!("{task}  {available}");
+            ready &= available;
+        }
     }
+    reply::put(json!({"readiness":tasks,"scope":scope.unwrap_or("all"),"ready":ready}));
     println!("已检查本地设置，未验证账号或凭据有效期，未执行投稿。");
     if !ready {
         reply::put(

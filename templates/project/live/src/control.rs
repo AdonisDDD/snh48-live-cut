@@ -5,6 +5,26 @@ use std::{fs::File, sync::OnceLock};
 
 static INSTALL: OnceLock<File> = OnceLock::new();
 static LOCK: OnceLock<File> = OnceLock::new();
+impl domain::Next {
+    pub fn key(self) -> &'static str {
+        use domain::Next::*;
+        match self {
+            Reconcile => "reconcile_original_account",
+            Audit => "verify_receipt",
+            Recover => "recover",
+            Revise => "revise_and_review",
+            Review => "review_locked_version",
+            Seal => "inspect_and_seal",
+            Cleanup => "preview_cleanup",
+            Source => "check_source",
+            Render => "render_next",
+            Analyze => "analyze",
+            Inspect => "inspect_export",
+            Resolve => "resolve_pending",
+            Closed => "none",
+        }
+    }
+}
 pub fn lock(root: &Path, args: &[String]) -> Result<()> {
     let checking = env::var_os("IDOLCUT_INSTALL_CHECK").is_some()
         && (args == ["db", "init"] || args == ["account", "--help"]);
@@ -67,6 +87,11 @@ pub fn route(root: &Path, args: &[String]) -> Result<bool> {
     let words = args.iter().map(String::as_str).collect::<Vec<_>>();
     let args = words.as_slice();
     match args {
+        ["settings", key, rest @ ..] => {
+            let db = recordings::open(root)?;
+            profile::settings(root, &db, key, rest)?;
+            return Ok(true);
+        }
         ["submit", rest @ ..] => {
             posting::preview(root, rest)?;
             return Ok(true);
@@ -99,7 +124,10 @@ pub fn route(root: &Path, args: &[String]) -> Result<bool> {
             let current = members::readonly(root, &profile::current_id(root)?)?;
             db.execute_batch("BEGIN DEFERRED")?;
             let mut jobs=rows(&db,"SELECT b.batch,b.live_id,b.plan,b.revision,b.keep,r.status,r.edit_status,
-                p.phase,p.ordinal,p.total,c.clip_id,CASE WHEN p.phase!='ready' THEN p.version END AS version,p.bvid,v.folder,s.uid AS sealed_uid,s.sealed,a.attempt,a.result AS attempt_result,a.uid AS original_uid,m.uid AS bound_uid,coalesce(e.epoch,0) AS binding_epoch,json_extract(s.snapshot,'$.binding_epoch') AS sealed_epoch
+                p.phase,p.ordinal,p.total,c.clip_id,CASE WHEN p.phase!='ready' THEN p.version END AS version,
+                p.bvid,v.folder,s.uid AS sealed_uid,s.sealed,a.attempt,a.result AS attempt_result,
+                a.uid AS original_uid,m.uid AS bound_uid,coalesce(e.epoch,0) AS binding_epoch,
+                json_extract(s.snapshot,'$.binding_epoch') AS sealed_epoch,json_extract(s.snapshot,'$.workflow') AS workflow
                 FROM batch_jobs b JOIN recordings r USING(member_id,live_id)
                 LEFT JOIN cut_progress p USING(member_id,live_id)
                 LEFT JOIN candidates c ON c.batch=b.batch AND c.member_id=b.member_id AND c.live_id=b.live_id
@@ -111,27 +139,19 @@ pub fn route(root: &Path, args: &[String]) -> Result<bool> {
                 LEFT JOIN binding_epochs e ON e.member_id=b.member_id
                 WHERE b.member_id=? AND b.closed=0 ORDER BY b.created,b.live_id",[current.id])?;
             for job in &mut jobs {
-                let next = match job["phase"].as_str() {
-                    Some("submitting") => "reconcile_original_account",
-                    Some("posted") => "verify_receipt",
-                    Some("rendering") => "recover",
-                    Some("review")
-                        if !job["sealed"].is_null()
-                            && (job["sealed_uid"] != job["bound_uid"]
-                                || job["sealed_epoch"] != job["binding_epoch"]) =>
-                    {
-                        "revise_and_review"
-                    }
-                    Some("review") if !job["sealed"].is_null() => "review_locked_version",
-                    Some("review") => "inspect_and_seal",
-                    _ if job["edit_status"] == "done" || job["edit_status"] == "skipped" => {
-                        "preview_cleanup"
-                    }
-                    _ if job["status"] != "downloaded" => "check_source",
-                    _ if job["plan"].is_string() => "render_next",
-                    _ => "analyze",
-                };
-                job["next"] = json!(next);
+                let phase = domain::Phase::parse(job["phase"].as_str().unwrap_or("ready"))?;
+                let auto = job["workflow"] == "direct";
+                let next = domain::queue_next(
+                    phase,
+                    !job["sealed"].is_null(),
+                    !auto
+                        && job["sealed_uid"] == job["bound_uid"]
+                        && job["sealed_epoch"] == job["binding_epoch"],
+                    matches!(job["edit_status"].as_str(), Some("done" | "skipped")),
+                    job["status"] == "downloaded",
+                    job["plan"].is_string(),
+                );
+                job["next"] = json!(next.key());
             }
             let pending=rows(&db,"SELECT p.live_id,p.clip_id,p.version,p.uid,p.bvid,p.state,p.reason,p.error,p.target,
                 p.zone_ok,p.statement_ok,p.season_ok,p.public_ok,d.action,d.replacement
@@ -145,9 +165,22 @@ pub fn route(root: &Path, args: &[String]) -> Result<bool> {
                 "SELECT r.live_id,r.started_at,r.kind,r.status,r.edit_status FROM recordings r WHERE member_id=? AND edit_status NOT IN ('done','skipped') AND NOT EXISTS(SELECT 1 FROM batch_jobs b WHERE r.member_id=b.member_id AND r.live_id=b.live_id AND b.closed=0) ORDER BY r.started_at DESC",
                 [current.id],
             )?;
+            let keywords = keywords::list(&db, current.id)?;
+            let awaiting = rows(
+                &db,
+                "SELECT DISTINCT p.uid,c.batch FROM posts p JOIN candidates c USING(clip_id)
+                 JOIN review_seals s USING(version) WHERE p.member_id=? AND p.target IS NULL
+                 AND json_extract(s.snapshot,'$.target')='awaiting-season'
+                 AND p.state IN ('pending','public') AND p.error IS NULL
+                 AND p.zone_ok=1 AND p.statement_ok=1 ORDER BY p.uid,c.batch",
+                [current.id],
+            )?;
+            let mode = profile::mode(&db, current.id)?;
             db.execute_batch("COMMIT")?;
             reply::put(
-                json!({"member_id":current.id.to_string(),"name":current.name,"jobs":jobs,"pending":pending,"unbatched":standalone,"next":if !jobs.is_empty()||!pending.is_empty(){"inspect_queue"}else if !standalone.is_empty(){"select_recording"}else{"none"}}),
+                json!({"member_id":current.id.to_string(),"name":current.name,"mode":mode,"keywords":keywords,
+                    "jobs":jobs,"pending":pending,"unbatched":standalone,"awaiting_seasons":awaiting,
+                    "next":if !jobs.is_empty()||!pending.is_empty()||!awaiting.is_empty(){"inspect_queue"}else if !standalone.is_empty(){"select_recording"}else{"none"}}),
             );
         }
         ["account", rest @ ..] => account::run(&db, root, rest)?,
@@ -186,6 +219,9 @@ pub fn route(root: &Path, args: &[String]) -> Result<bool> {
                 )? > 0,
                 "没有该批次"
             )
+        }
+        ["plan", "keywords", input] | ["plan", "keywords", input, "--review"] => {
+            keywords::plan_review(root, &db, member()?, input, args.len() == 4)?;
         }
         ["plan", "show", live, "--json"] => {
             let job = Job {
@@ -293,7 +329,10 @@ pub fn route(root: &Path, args: &[String]) -> Result<bool> {
                     audit::pending(&db, root, None, Some(batch), None)?;
                 }
                 ensure!(
-                    cleanup::preview_id(&db, root, who, batch)? == preview,
+                    domain::preview_matches(
+                        Some(preview.as_bytes()),
+                        cleanup::preview_id(&db, root, who, batch)?.as_bytes()
+                    ),
                     "核验内容已变化，请重新预览"
                 );
             } else {
@@ -315,7 +354,7 @@ pub fn route(root: &Path, args: &[String]) -> Result<bool> {
             );
         }
         ["cut", live, "seal", version, target] => {
-            posting::seal(&db, root, member()?, live, version, target)?
+            posting::seal(&db, root, member()?, live, version, target, false)?
         }
         ["rejected", action @ ("revise" | "abandon"), bv] => {
             let tx = db.unchecked_transaction()?;
@@ -323,6 +362,7 @@ pub fn route(root: &Path, args: &[String]) -> Result<bool> {
             tx.commit()?;
         }
         ["audit", "pending"] => audit::pending(&db, root, Some(member()?), None, None)?,
+        ["audit", bv, "--aid", aid] => audit::recover(&db, root, bv, aid)?,
         ["audit", bv] => audit::pending(&db, root, None, None, Some(bv))?,
         ["zone", bv, rest @ ..] => audit::zone(&db, root, bv, rest)?,
         ["season", "add", bv, target] => audit::add(&db, root, bv, target)?,
@@ -362,5 +402,11 @@ fn read_queue_db(root: &Path) -> Result<Option<Connection>> {
     }
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let v: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    Ok((v == 2).then_some(db))
+    Ok((v == 2
+        && ledger::exists(
+            &db,
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='keyword_rules'",
+            [],
+        )?)
+    .then_some(db))
 }

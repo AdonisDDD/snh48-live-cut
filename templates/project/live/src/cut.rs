@@ -3,9 +3,9 @@
 use super::*;
 use domain::Phase;
 use profile::Member;
-impl Progress {
-    pub fn stage(&self) -> Result<Phase> {
-        Ok(match self.phase.as_str() {
+impl Phase {
+    pub fn parse(s: &str) -> Result<Phase> {
+        Ok(match s {
             "ready" => Phase::Ready,
             "rendering" => Phase::Rendering,
             "review" => Phase::Review,
@@ -47,6 +47,9 @@ pub struct Progress {
 }
 
 impl Progress {
+    pub fn stage(&self) -> Result<Phase> {
+        Phase::parse(&self.phase)
+    }
     pub fn version(&self) -> &str {
         &self.version
     }
@@ -188,17 +191,30 @@ pub fn rendered(db: &Connection, uid: i64, id: i64, p: &Progress, success: bool)
 }
 
 fn advance(db: &Connection, uid: i64, id: i64, p: &Progress) -> Result<()> {
+    let tx = db.unchecked_transaction()?;
+    finish(&tx, uid, id, p, None)?;
+    Ok(tx.commit()?)
+}
+pub(crate) fn finish(
+    tx: &Connection,
+    uid: i64,
+    id: i64,
+    p: &Progress,
+    rejected_count: Option<usize>,
+) -> Result<()> {
     ensure!(
         matches!(p.phase.as_str(), "review" | "posted"),
         "当前步骤不可结束"
     );
-    let tx = db.unchecked_transaction()?;
     let key = id.to_string();
-    if p.phase == "posted" {
+    let rejected = rejected_count.is_some();
+    let mut verified = false;
+    if p.phase == "posted" && !rejected {
         let checked = tx.query_row("SELECT state AS moderation,public_ok,zone_ok,statement_ok,season_ok,error IS NOT NULL AS failed
             FROM posts WHERE member_id=? AND live_id=? AND version=? AND bvid=?",
             params![uid,key,p.version,p.bvid],|r|domain::Publication::read(r,true))?;
         let checked = domain::checked(&checked);
+        verified = checked;
         ensure!(
             domain::transition(p.stage()?, Phase::Ready, false, p.bvid.is_some(), checked),
             "尚未核实平台状态、分区、声明或合集，禁止推进"
@@ -222,10 +238,6 @@ fn advance(db: &Connection, uid: i64, id: i64, p: &Progress) -> Result<()> {
         )? == 1,
         "当前候选身份缺失或已处理，请先对账"
     );
-    let published = p
-        .published
-        .checked_add(usize::from(p.phase == "posted"))
-        .context("计数异常")?;
     // 已完成场次只重做指定退稿，后面的条目已经处理过。
     let repair: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM rejection_decisions d JOIN render_versions v
@@ -240,7 +252,21 @@ fn advance(db: &Connection, uid: i64, id: i64, p: &Progress) -> Result<()> {
             [&p.version],
         )?;
     }
-    let next = domain::advance(p.ordinal, p.total, repair);
+    let (next, counted) = domain::outcome(
+        p.stage()?,
+        p.ordinal,
+        p.total,
+        repair,
+        p.phase == "review",
+        p.bvid.is_some(),
+        verified,
+        rejected,
+    )
+    .context("回执未核实或结束状态冲突")?;
+    let published = rejected_count
+        .unwrap_or(p.published)
+        .checked_add(usize::from(counted))
+        .context("计数异常")?;
     if next == 0 {
         ensure!(tx.execute("DELETE FROM cut_progress WHERE member_id=? AND live_id=? AND phase=? AND version=?",
             params![uid,key,p.phase,p.version])?==1,"进度已变化");
@@ -253,7 +279,6 @@ fn advance(db: &Connection, uid: i64, id: i64, p: &Progress) -> Result<()> {
         let state = if submitted { "done" } else { "skipped" };
         ensure!(tx.execute("UPDATE recordings SET edit_status=?,edited_at=datetime('now') WHERE member_id=? AND live_id=? AND edit_status='editing'",
             params![state,uid,key])?==1,"场次未在处理中");
-        tx.commit()?;
         println!(
             "场次 {id} {state}，提交信息已核实 {published} 条，批次目录 {}",
             p.dir
@@ -267,7 +292,6 @@ fn advance(db: &Connection, uid: i64, id: i64, p: &Progress) -> Result<()> {
             )? == 1,
             "进度已变化"
         );
-        tx.commit()?;
     }
     Ok(())
 }
@@ -299,13 +323,14 @@ pub(crate) fn submit(
     id: i64,
     p: &Progress,
     advance_verified: bool,
+    run: Option<&posting::DirectRun>,
 ) -> Result<()> {
     ensure!(p.phase == "review", "状态变化，禁止重投");
     ensure!(
         recordings::refresh(db, root, uid, id)? == "downloaded",
         "原片不可用"
     );
-    let bv = posting::publish(db, root, uid, &id.to_string(), p.version())?;
+    let bv = posting::publish(db, root, uid, &id.to_string(), p.version(), run)?;
     if let Some(bv) = bv {
         if advance_verified {
             let posted = get(db, uid, id)?.context("缺少已投稿状态")?;
@@ -314,7 +339,9 @@ pub(crate) fn submit(
                 "回执已变化"
             );
             advance(db, uid, id, &posted)?;
-            reply::put(json!({"verified":true,"next":"queue"}));
+            reply::put(
+                json!({"phase":if posted.ordinal==posted.total{"done"}else{"ready"},"verified":true,"next":"queue"}),
+            );
         } else {
             println!("已提交 {bv}，核对结果后用 verified 继续");
         }
@@ -351,13 +378,28 @@ pub fn run(
     }
     let arg = value.unwrap_or_default();
     match action {
-        "show" if value.is_none() => {}
+        "show" if value.is_none() => {
+            if p.phase == "review" {
+                let live = id.to_string();
+                let scan = keywords::Scan::load(db, root, uid, &live)?;
+                if scan.enabled() {
+                    let job = ledger::Job {
+                        db,
+                        root,
+                        member: uid,
+                        live: &live,
+                    };
+                    scan.check(&plan::pending_clip(job, p.version(), p.ordinal)?, false)?
+                        .report();
+                }
+            }
+        }
         "revise" if p.phase == "review" && arg == p.version => {
             transition(db, uid, id, &p, Phase::Ready, false)?
         }
         "skip" if p.phase == "review" && arg == p.version => advance(db, uid, id, &p)?,
         "publish" if p.phase == "review" && arg == p.version => {
-            submit(root, db, uid, id, &p, false)?
+            submit(root, db, uid, id, &p, false, None)?
         }
         "unsubmitted" if p.phase == "submitting" && arg == p.version => {
             bail!(
@@ -391,4 +433,151 @@ pub fn run(
         p.show();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> Result<(std::path::PathBuf, Connection, Member)> {
+        let root = Path::new(ROOT)
+            .join(".tmp")
+            .join(Uuid::new_v4().to_string());
+        let db = recordings::open(&root)?;
+        let m = Member {
+            id: 7,
+            name: "测试".into(),
+            group: "团".into(),
+            team: None,
+        };
+        db.execute_batch("INSERT INTO recordings(live_id,member_id,member,started_at,kind,title,filename,status,source_path)
+            VALUES('42',7,'测试','2026-12-11T21:00:00+08:00','电台','A','a.mp4','downloaded','Source/a.mp4'),
+                  ('43',7,'测试','2026-12-11T22:00:00+08:00','视频','B','b.mp4','downloaded','Source/b.mp4');")?;
+        db.execute_batch("INSERT INTO batch_jobs(batch,member_id,live_id,created,revision) VALUES('test',7,'42',1,1);
+          INSERT INTO candidates VALUES('a','test',7,'42',1,'one','waiting'),('b','test',7,'42',2,'two','waiting');")?;
+        Ok((root, db, m))
+    }
+
+    #[test]
+    fn interruption_never_claims_manual_files() -> Result<()> {
+        let (root, db, m) = fixture()?;
+        let p = reserve(&db, 7, 42, 2, 1, ("a", 1))?;
+        let path = root.join(p.target()).join("01-手工");
+        fs::create_dir_all(&path)?;
+        for file in ["视频.mp4", "封面.jpg"] {
+            fs::write(path.join(file), b"kept!")?;
+        }
+        assert!(run(&root, &db, &m, 42, "recover", Some(p.version())).is_err());
+        assert_eq!(get(&db, 7, 42)?.unwrap().phase, "rendering");
+        assert!(!ledger::exists(&db, "SELECT 1 FROM generated_files", [])?);
+        assert_eq!(fs::read(path.join("视频.mp4"))?, b"kept!");
+        fs::rename(root.join(p.target()), root.join("external"))?;
+        run(&root, &db, &m, 42, "recover", Some(p.version()))?;
+        assert_eq!(get(&db, 7, 42)?.unwrap().phase, "ready");
+        assert_eq!(fs::read(root.join("external/01-手工/封面.jpg"))?, b"kept!");
+        drop(db);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn revision_resume_and_final_cleanup() -> Result<()> {
+        let (root, db, m) = fixture()?;
+        let p = reserve(&db, 7, 42, 2, 1, ("a", 1))?;
+        rendered(&db, 7, 42, &p, true)?;
+        assert!(next(&db, 7, 42, 2).is_err());
+        assert!(next(&db, 7, 43, 1).is_err());
+        assert!(work::change(&db, &root, &m, 42, "reset", None).is_err());
+        assert!(run(&root, &db, &m, 42, "cleaned", None).is_err());
+        run(&root, &db, &m, 42, "revise", Some(&p.version))?;
+        let revised = reserve(&db, 7, 42, 2, 1, ("a", 1))?;
+        assert_ne!(p.version, revised.version);
+        rendered(&db, 7, 42, &revised, true)?;
+        assert!(run(&root, &db, &m, 42, "publish", Some(&p.version)).is_err());
+        let version = get(&db, 7, 42)?.unwrap();
+        assert!(domain::transition(
+            version.stage()?,
+            Phase::Submitting,
+            false,
+            false,
+            false
+        ));
+        assert_eq!(
+            db.execute(
+                "UPDATE cut_progress SET phase='submitting' WHERE version=? AND phase='review'",
+                [version.version()]
+            )?,
+            1
+        );
+        drop(db);
+        let db = recordings::open(&root)?;
+        assert!(run(&root, &db, &m, 42, "publish", Some(&version.version)).is_err());
+        assert!(run(&root, &db, &m, 42, "skip", Some(&version.version)).is_err());
+        let bv = concat!("BV1", "abcdefghj");
+        let submitting = get(&db, 7, 42)?.unwrap();
+        assert!(domain::transition(
+            submitting.stage()?,
+            Phase::Posted,
+            false,
+            false,
+            false
+        ));
+        assert_eq!(db.execute("UPDATE cut_progress SET phase='posted',bvid=? WHERE version=? AND phase='submitting'",params![bv,submitting.version()])?,1);
+        assert!(run(&root, &db, &m, 42, "verified", Some(bv)).is_err());
+        db.execute(
+            "INSERT INTO review_seals VALUES(?,'9','{}',1)",
+            [&version.version],
+        )?;
+        db.execute("INSERT INTO posts(version,uid,member_id,live_id,clip_id,bvid,title,submitted,zone_ok,statement_ok,season_ok,state)
+            VALUES(?,'9',7,'42','a',?,'test',1,1,1,1,'pending')",params![version.version,bv])?;
+        assert!(
+            run(
+                &root,
+                &db,
+                &m,
+                42,
+                "verified",
+                Some(concat!("BV1", "000000000"))
+            )
+            .is_err()
+        );
+        run(&root, &db, &m, 42, "verified", Some(bv))?;
+        assert_eq!(next(&db, 7, 42, 2)?, 2);
+        assert!(next(&db, 7, 42, 1).is_err());
+        let last = reserve(&db, 7, 42, 2, 2, ("b", 1))?;
+        rendered(&db, 7, 42, &last, true)?;
+        run(&root, &db, &m, 42, "skip", Some(&last.version))?;
+        assert!(!active(&db, 7, 42)?);
+        assert!(run(&root, &db, &m, 42, "cleaned", None).is_err());
+        db.execute("UPDATE batch_jobs SET closed=1", [])?;
+        run(&root, &db, &m, 42, "cleaned", None)?;
+        assert_eq!(db.query_row("SELECT count(*) FROM recordings WHERE live_id='42' AND edit_status='done' AND status='missing' AND output_dir IS NULL",[],|r|r.get::<_,i64>(0))?,1);
+        assert!(!recordings::needs_download(&db, 7, 42)?);
+        assert!(reserve(&db, 7, 42, 2, 1, ("a", 1)).is_err());
+        drop(db);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn no_success_or_all_skipped() -> Result<()> {
+        let (root, db, m) = fixture()?;
+        assert!(reserve(&db, 8, 42, 1, 1, ("a", 1)).is_err());
+        let p = reserve(&db, 7, 42, 1, 1, ("a", 1))?;
+        rendered(&db, 7, 42, &p, false)?;
+        assert_eq!(next(&db, 7, 42, 1)?, 1);
+        let retry = reserve(&db, 7, 42, 1, 1, ("a", 1))?;
+        rendered(&db, 7, 42, &retry, true)?;
+        run(&root, &db, &m, 42, "skip", Some(&retry.version))?;
+        assert_eq!(
+            db.query_row(
+                "SELECT edit_status FROM recordings WHERE live_id='42'",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            "skipped"
+        );
+        drop(db);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 }

@@ -91,6 +91,32 @@ fn draw(target: &mut Pixmap, fragment: &str, opt: &usvg::Options<'_>) -> Result<
     Ok(())
 }
 
+fn foreground(hex: &str) -> String {
+    let Ok(rgb) = u32::from_str_radix(hex.trim_start_matches('#'), 16) else {
+        return hex.into();
+    };
+    let [_, r, g, b] = rgb.to_be_bytes();
+    if !crate::domain::dark(r, g, b) {
+        return hex.into();
+    }
+    let [r, g, b] = [r, g, b].map(|c| crate::domain::tint(c, 255, 60));
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+#[test]
+fn foreground_keeps_light_colors_and_lifts_dark_ones() {
+    assert_eq!(foreground("#FFFF00"), "#FFFF00");
+    assert_eq!(foreground("#0000FF"), "#9999ff");
+    let mut count = 0;
+    for line in include_str!("../../references/palette.csv").lines().skip(1) {
+        let color = foreground(line.split(',').nth(3).unwrap());
+        let [_, r, g, b] = u32::from_str_radix(&color[1..], 16).unwrap().to_be_bytes();
+        assert!(!crate::domain::dark(r, g, b));
+        count += 1;
+    }
+    assert_eq!(count, 24);
+}
+
 impl Scene {
     pub fn basic(c: &Canvas<'_>) -> Self {
         let radio = c.video.is_none();
@@ -98,14 +124,8 @@ impl Scene {
         let accent = c.accent;
         let person = escape(c.meta["name"].as_str().unwrap_or_default());
         let group = escape(c.meta["group"].as_str().unwrap_or_default());
-        let date = escape(
-            c.meta["date"]
-                .as_str()
-                .unwrap_or_default()
-                .get(..10)
-                .unwrap_or_default(),
-        )
-        .replace('-', ".");
+        let date = c.meta["date"].as_str().unwrap_or_default();
+        let date = escape(date.get(..10).unwrap_or(date)).replace('-', ".");
         let kind = if radio { "电台" } else { "直播" };
         let (x, y, w, h, size) = if wide {
             (1250, 990, 1230, 150, 54)
@@ -136,7 +156,11 @@ impl Scene {
         <text x="{left}" y="{top}" font-size="{label}" fill="white" font-weight="700">{group}　{person}</text>
         <text x="{left}" y="{footer}" font-size="32" fill="#d0d6e2">{date}　 /　{kind}</text>"##
         );
-        let color = if c.cover && !wide { accent } else { "#fffaf0" };
+        let color = if c.cover && !wide {
+            foreground(accent)
+        } else {
+            "#fffaf0".into()
+        };
         Self {
             background,
             caption: TextArea {
@@ -144,7 +168,7 @@ impl Scene {
                 width: w,
                 height: h,
                 size,
-                color: color.into(),
+                color,
             },
             wave: radio.then_some(Wave {
                 rect: [200, 730, 1520, 114],
@@ -155,7 +179,7 @@ impl Scene {
     }
 }
 
-fn design(c: &Canvas<'_>) -> Result<Scene> {
+pub(super) fn design(c: &Canvas<'_>) -> Result<Scene> {
     let requested = &c.clip["art"]["creative_name"];
     let named = if requested.is_null() {
         c.meta["creative"]["name"].as_str()
@@ -168,16 +192,23 @@ fn design(c: &Canvas<'_>) -> Result<Scene> {
         )
     };
     if let Some(name) = named {
-        if let Some(scene) = crate::scenes::design(c, Some(name)) {
+        let resolved = crate::scenes::design(c, Some(name));
+        ensure!(
+            crate::domain::scene_allowed(
+                true,
+                resolved.is_some(),
+                !requested.is_null(),
+                c.meta["automatic"] == true
+            ),
+            "指定或默认创意尚未在该成员和类型下注册，不能自动使用基础画面"
+        );
+        if let Some(scene) = resolved {
             if c.cover {
                 let design = serde_json::json!({"requested_design":name,"resolved_design":name,"fallback_used":false});
                 println!("{design}");
                 crate::reply::append("designs", design);
             }
             return Ok(scene);
-        }
-        if !requested.is_null() {
-            bail!("本条指定的创意尚未在该成员和类型下注册");
         }
         if c.cover {
             eprintln!("当前创意仅有文字参考，使用成员或基础画面，请核对实际设计");
@@ -204,6 +235,7 @@ fn caption(
     area: &TextArea,
     text: &str,
     keyword: &str,
+    speaker: Option<&str>,
     accent: &str,
     opt: &usvg::Options<'_>,
 ) -> Result<()> {
@@ -233,7 +265,11 @@ fn caption(
             } else {
                 escape(line)
             };
-            body.push_str(&format!(r#"<text x="{cx}" y="{y}" font-size="{size}" fill="{}" font-weight="700" text-anchor="middle">{content}</text>"#,area.color));
+            let label = speaker
+                .filter(|_| i == 0)
+                .map(|name| format!(r#"<tspan fill="{accent}">{}　</tspan>"#, escape(name)))
+                .unwrap_or_default();
+            body.push_str(&format!(r#"<text x="{cx}" y="{y}" font-size="{size}" fill="{}" font-weight="700" text-anchor="middle">{label}{content}</text>"#,area.color));
         }
         let svg = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" font-family="{}">{body}</svg>"#,
@@ -262,22 +298,22 @@ pub(super) fn paint(c: &Canvas<'_>, opt: &usvg::Options<'_>, title: &str) -> Res
     let scene = design(c)?;
     let mut pix = background(&scene, opt)?;
     let headline = c.clip["art"]["headline"].as_str().unwrap_or(title);
-    caption(&mut pix, &scene.caption, headline, "", c.accent, opt)?;
+    caption(&mut pix, &scene.caption, headline, "", None, c.accent, opt)?;
     if let Some(w) = &scene.wave {
-        w.draw(&mut pix, c, c.total)?;
+        w.draw(&mut pix, c, c.total, &foreground(c.accent))?;
     }
     Ok(pix)
 }
 
 impl Wave {
-    fn draw(&self, pix: &mut Pixmap, c: &Canvas<'_>, frame: usize) -> Result<()> {
+    fn draw(&self, pix: &mut Pixmap, c: &Canvas<'_>, frame: usize, accent: &str) -> Result<()> {
         let [x, y, w, h] = self.rect;
         let count = c.peaks.len();
         ensure!(
             count > 0 && w >= count && crate::domain::rectangle(x, y, w, h),
             "电台波形区域无效"
         );
-        let rgb = u32::from_str_radix(c.accent.trim_start_matches('#'), 16)?.to_be_bytes();
+        let rgb = u32::from_str_radix(accent.trim_start_matches('#'), 16)?.to_be_bytes();
         for (i, peak) in c.peaks.iter().enumerate() {
             let color = if i as u128 * (c.total as u128) < frame as u128 * (count as u128) {
                 &rgb[1..]
@@ -334,6 +370,24 @@ impl<'a> Painter<'a> {
             .get(lookup)
             .filter(|(a, b)| crate::domain::subtitle(*a, *b, at))
             .map(|_| lookup);
+        let (speaker, accent) = if let Some(i) = index
+            && c.clip["guests"].as_array().is_some_and(|g| !g.is_empty())
+        {
+            let id = lines[i]
+                .get(4)
+                .unwrap_or(&c.meta["member_id"])
+                .as_str()
+                .context("缺少发言人 ID")?;
+            let voice = &c.meta["speakers"][id];
+            (
+                Some(voice["name"].as_str().context("发言人未核实")?),
+                voice["color"].as_str().context("发言人应援色未补齐")?,
+            )
+        } else {
+            (None, c.accent)
+        };
+        let accent = foreground(accent);
+        let accent = accent.as_str();
         let at = at as f64 / 1e9;
         let motion = self
             .scene
@@ -356,14 +410,15 @@ impl<'a> Painter<'a> {
                     &self.scene.caption,
                     line[2].as_str().unwrap_or_default(),
                     line.get(3).and_then(Value::as_str).unwrap_or(""),
-                    c.accent,
+                    speaker,
+                    accent,
                     self.opt,
                 )?;
             }
             self.last = Some((index, motion));
         }
         if let Some(w) = &self.scene.wave {
-            w.draw(&mut self.picture, c, frame + 1)?;
+            w.draw(&mut self.picture, c, frame + 1, accent)?;
         }
         Ok(self.picture.data())
     }

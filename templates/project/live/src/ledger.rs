@@ -305,17 +305,60 @@ pub fn publish_directory(root: &Path, from: &Path, to: &Path) -> Result<()> {
     )?;
     Ok(())
 }
-fn package_evidence(dir: &Path) -> Result<String> {
-    let folder = posting::folder(dir)?;
+pub fn files(folder: &Path) -> Result<Value> {
     let mut evidence = vec![];
     for name in ["视频.mp4", "封面.jpg"] {
-        let p = folder.join(name);
+        let p = safe(folder, name)?;
         let stamp = identity(&p)?;
+        ensure!(p.metadata()?.len() > 0, "生成物为空");
         let sha = digest(&p)?;
         ensure!(stamp == identity(&p)?, "生成物在检查中变化");
         evidence.push(json!([name, stamp, sha]));
     }
-    Ok(json!([folder.strip_prefix(dir)?, evidence]).to_string())
+    Ok(Value::Array(evidence))
+}
+pub fn package_evidence(dir: &Path) -> Result<String> {
+    let folder = posting::folder(dir)?;
+    Ok(json!([folder.strip_prefix(dir)?, files(&folder)?]).to_string())
+}
+pub fn verify_package(
+    db: &Connection,
+    member: i64,
+    live: &str,
+    version: &str,
+    dir: &str,
+    folder: &Path,
+    inputs: &str,
+    same_clip: bool,
+) -> Result<Value> {
+    let (uid, id, path, receipt, stamp): (i64, String, String, String, String) = db
+        .query_row(
+            "SELECT member_id,live_id,folder,evidence,digest FROM output_receipts
+         JOIN render_cast USING(version) WHERE version=?",
+            [version],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .context("缺少完整制作凭据，请 revise 后重新制作")?;
+    let evidence = files(folder)?;
+    let current = json!([folder.file_name().and_then(|n| n.to_str()), evidence]).to_string();
+    if stamp != inputs {
+        reply::put(json!({"error":"cast_changed","next":"revise_and_review"}));
+    }
+    ensure!(
+        domain::output_current(
+            true,
+            uid == member && id == live && dir == path,
+            current == receipt,
+            stamp == inputs,
+            same_clip
+        ),
+        "制作依据、目录、视频或封面已变化，保留现场，请重新制作并复核"
+    );
+    let mut hashes = json!({});
+    for item in evidence.as_array().unwrap() {
+        hashes[item[0].as_str().unwrap()] = item[2].clone();
+    }
+    Ok(hashes)
 }
 // Captured in the private staging directory after codec validation and BEFORE rename.
 pub fn complete_render(
@@ -324,9 +367,16 @@ pub fn complete_render(
     id: i64,
     p: &cut::Progress,
     staging: &Path,
+    stamp: &str,
 ) -> Result<()> {
     let evidence = package_evidence(staging)?;
+    let tx = db.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO render_cast VALUES(?,?)",
+        params![p.version(), stamp],
+    )?;
     ensure!(db.execute("INSERT INTO output_receipts SELECT version,member_id,live_id,?4,?5 FROM cut_progress WHERE member_id=?1 AND live_id=?2 AND phase='rendering' AND version=?3",
       params![member,id.to_string(),p.version(),p.target(),evidence])?==1,"渲染版本已变化");
+    tx.commit()?;
     Ok(())
 }

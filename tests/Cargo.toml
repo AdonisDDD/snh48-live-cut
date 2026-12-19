@@ -1,0 +1,21 @@
+[package]
+name = "skill-tests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+[workspace]
+[dependencies]
+serde_json = "1"
+[dev-dependencies]
+tempfile = "3"
+rusqlite = { version = "0.37", features = ["bundled"] }
+rustix = { version = "1", features = ["pty","fs"] }
+sha2 = "0.11.3"
+[[bin]]
+name = "fixture"
+path = "fixture.rs"
+test = false
+[[test]]
+name = "journey"
+path = "standalone.rs"

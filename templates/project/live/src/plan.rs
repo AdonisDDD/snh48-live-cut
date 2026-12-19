@@ -37,7 +37,7 @@ impl serde_json::ser::Formatter for Canonical {
         }
     }
 }
-fn signature(clip: &Value) -> Result<String> {
+pub(crate) fn signature(clip: &Value) -> Result<String> {
     let mut data = clip.as_object().context("候选须为对象")?.clone();
     data.remove("clip_id");
     let mut bytes = Vec::new();
@@ -195,7 +195,11 @@ fn update(job: Job, plan: &mut Value, amend: bool) -> Result<Revision> {
         .filter(|a| amend || !a.is_empty())
         .context("请提供候选列表")?;
     validate(clips)?;
-    if !clips.is_empty() {
+    let progress = cut::get(db, member, live.parse()?)?;
+    let ordinal = progress.as_ref().map_or(1, |p| p.ordinal);
+    let completed = domain::completed_prefix(ordinal, clips.len()).context("方案缺少已处理条目")?;
+    // Historical slots remain subject to candidate_order and retain below.
+    if clips.len() > completed {
         let (path, kind): (String, String) = db
             .query_row(
                 "SELECT source_path,kind FROM recordings WHERE member_id=? AND live_id=?",
@@ -203,9 +207,8 @@ fn update(job: Job, plan: &mut Value, amend: bool) -> Result<Revision> {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .context("原片不可用")?;
-        render::preflight(&safe(root, path)?, kind == "电台", clips)?;
+        render::preflight(&safe(root, path)?, kind == "电台", &clips[completed..])?;
     }
-    let progress = cut::get(db, member, live.parse()?)?;
     if job.current()?.is_none() {
         ensure!(
             progress.is_none() && !amend,
@@ -236,7 +239,6 @@ fn update(job: Job, plan: &mut Value, amend: bool) -> Result<Revision> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let ordinal = progress.as_ref().map_or(1, |p| p.ordinal);
     ensure!(
         progress.as_ref().is_none_or(|p| p.phase == "ready"),
         "先处理当前版本，变更待审条目先 revise"
@@ -248,7 +250,6 @@ fn update(job: Job, plan: &mut Value, amend: bool) -> Result<Revision> {
             params![batch.id, member, live, ordinal],
         )?;
     ensure!(!(repair && amend), "返修仅允许修改当前条");
-    let completed = ordinal.checked_sub(1).context("进度异常")?;
     let finished = amend && clips.len() == completed;
     ensure!(clips.len() >= ordinal || finished, "必须保留全部已处理候选");
     let state: String = db.query_row(
@@ -519,4 +520,33 @@ pub fn patch(job: Job, version: &str, by_id: bool, which: &str, text: &str) -> R
     let rev = update(job, &mut plan, false)?;
     tx.commit()?;
     Ok(rev)
+}
+
+pub fn pending_clip(job: Job, version: &str, ordinal: usize) -> Result<Value> {
+    let b = job.batch()?;
+    let path = ledger::safe(job.root, b.plan.context("缺少待复核方案")?)?;
+    let data: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let clip = &data["clips"][ordinal.checked_sub(1).context("候选序号异常")?];
+    ensure!(
+        data["member_id"] == job.member.to_string()
+            && data["live_id"] == job.live
+            && data["revision"] == b.revision
+            && ledger::exists(
+                job.db,
+                "SELECT 1 FROM candidates JOIN render_versions USING(clip_id)
+                     WHERE batch=? AND member_id=? AND live_id=? AND clip_id=? AND signature=?
+                       AND position=? AND state='waiting' AND version=?",
+                params![
+                    b.id,
+                    job.member,
+                    job.live,
+                    clip["clip_id"].as_str().context("缺少候选身份")?,
+                    plan::signature(clip)?,
+                    ordinal,
+                    version
+                ]
+            )?,
+        "保存的方案与待审条目不符"
+    );
+    Ok(clip.clone())
 }

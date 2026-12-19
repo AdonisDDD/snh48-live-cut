@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English** · [Disclaimer](#disclaimer) · [Special thanks](#special-thanks)
 
-Turn idol livestreams and audio-only shows into short clips with Codex. Give it a member’s name and a date range. Codex reviews the full recording, finds highlights, edits the footage and designs a cover. You review one clip at a time and approve each version before it goes live.
+Turn idol livestreams and audio-only shows into short clips with Codex. Give it a member’s name and a date range. Codex reviews the full recording, finds highlights, edits the footage and designs a cover. Choose [serial review or direct publishing](templates/project/README.en.md#member-settings-and-publishing-modes) per member. Serial review is the default.
 
 > [!IMPORTANT]
 > **This Skill does not provide livestream or radio recordings, playback links, or a built-in client for authenticating with a streaming service, listing replays or downloading them.**
@@ -42,7 +42,7 @@ Upgrades retire recognized legacy submission tools and keep non-executable backu
 ## First-time setup
 
 1. **Enter credentials on your own device.** Open the `Setup.command` file Codex links to, or run `./Setup.command` in the workspace. The terminal hides your livestream token as you type. Enter `y` for one Bilibili account or `m` for several, choose QR login and confirm in the mobile app. Existing nonempty credential files are preserved. Press Enter to defer a step. Keep credentials and QR codes out of chat.
-2. **Send your preferences in one reply.** List members by roster name and assign a posting account to each. Click the primary and optional secondary colors in order on the local 24-color palette. Typed colors are disabled. For publishing, specify original work or repost, the source for any repost, and the appropriate AI disclosure. You can decide later if unsure.
+2. **Send your preferences in one reply.** List members by roster name and assign a posting account to each. Specify exact names from the 24-color palette or pick colors locally, primary first. For publishing, specify original work or repost, the source for any repost, and the appropriate AI disclosure. You can decide later if unsure.
 
 > Both local steps are complete. 示例甲 and 示例乙 share the account I just signed into. Original work, contains AI-generated content.
 
@@ -57,6 +57,9 @@ Use `./idolcut --version` to inspect the installed build. `./idolcut setup --jso
 | Clip 示例甲’s livestreams and radio shows from the past seven days. | Includes today in Beijing time, checks existing work, downloads only missing recordings and prepares the first clip. |
 | Just list 示例甲’s replays for December 11. | Lists sessions without downloading media or requiring Bilibili sign-in. |
 | Make one clip from my recording. Do not publish it. | Checks the recording’s identity, delivers the clip and cover, and keeps the original. |
+| Watch for schedule changes for everyone and new songs for one member. | Codex checks context from the start. Serial review flags relevant or uncertain clips. Direct publishing skips them. |
+| Set one member to direct publishing and keep another on serial review. | Saves and checks each member’s mode without submitting anything. |
+| Edit and post today’s recording for a member set to direct publishing. | Checks all guests and pauses for any missing colors before processing the remaining clips and reporting receipts. |
 | Resume my last batch. | Uses member and livestream IDs to recover progress, starting with any pending review or verification. |
 
 - **No results.** A successful, complete search with no video or audio replays and no local work to resume ends the task. Codex reports missing integration, expired credentials, failed searches and previously processed sessions separately.
@@ -69,9 +72,20 @@ Each numbered short-title folder contains `视频.mp4` and `封面.jpg`. Files a
 
 ## Requirements and data
 
+Run `./idolcut setup --for local --json` for local editing. The other checks are `replay`, `transcribe`, `publish` and `season`. Select the host with `./idolcut use MEMBER_ID`. Omit `--publish-all` for serial review even when the member has a direct publishing preference.
+
 - **Environment.** Use a POSIX shell, Rust 1.100.1, tar, Cargo and a C compiler. Online setup uses curl. The [native Rust renderer](scripts/render/mod.rs) uses resvg, FFmpeg, ffprobe and a local Chinese font. No browser is required. Transcription uses a local SenseVoice model and native sherpa-onnx. Only the color picker needs GPUI and GPUI Kit. See the [setup guide](references/project.md) and the [workspace manual](templates/project/README.en.md).
 - **Bilibili submission code is included.** The first build may fetch general Rust dependencies. Sign-in and collection management use a separate biliup CLI. The installer recognizes Apple Silicon macOS and x86_64 or ARM64 Linux. Offline testing was performed on macOS. Installation, sign-in and previews do not authorize publication.
 - **Local data.** Keep personal files in the working project and your local account directory. The Skill ships without a member roster, personal settings, credentials, databases, recordings or models. Setup preserves existing `.gitignore` rules and adds missing ones. If Git already tracks sensitive files, review them before entering credentials. Setup leaves the index and commit history intact.
+
+## Local verification
+
+Run the [offline tests](references/verification.md) from the root of the standalone Skill checkout. Cache the Rust dependencies first and provide FFmpeg, ffprobe and a Chinese font. Tests use synthetic media and local service doubles.
+
+```sh
+mkdir -p .tmp
+TMPDIR="$PWD/.tmp" cargo test --offline --locked --manifest-path tests/Cargo.toml --target-dir .tmp/tests
+```
 
 ## License
 

@@ -128,9 +128,6 @@ fn templates(skill: &Path) -> Result<Files> {
         "live/Cargo.lock",
         "live/src/main.rs",
         "live/src/replay.rs",
-        "live/src/members.rs",
-        "live/src/media.rs",
-        "live/src/setup.rs",
     ] {
         add(name, &format!("templates/project/{name}"))?;
     }
@@ -139,34 +136,6 @@ fn templates(skill: &Path) -> Result<Files> {
     add("uploader/LICENSE", "scripts/uploader/LICENSE")?;
     add("uploader/ORIGIN.md", "scripts/uploader/ORIGIN.md")?;
     add("uploader/build.sh", "templates/project/uploader/build.sh")?;
-    let base = "../../.tools/snh48-live-cut/";
-    let mut main =
-        String::from_utf8(files.remove("live/src/main.rs").unwrap())?.replace("../../../../", base);
-    for module in [
-        "account",
-        "audit",
-        "cleanup",
-        "configure",
-        "control",
-        "cut",
-        "designs",
-        "ledger",
-        "pipeline",
-        "plan",
-        "posting",
-        "profile",
-        "recordings",
-        "rejection",
-        "reply",
-        "work",
-    ] {
-        let decl = format!("mod {module};");
-        main = main.replace(
-            &decl,
-            &format!("#[path = \"{base}templates/project/live/src/{module}.rs\"]\n{decl}"),
-        );
-    }
-    files.insert("live/src/main.rs".into(), main.into_bytes());
     Ok(files)
 }
 fn mode(name: &str) -> u32 {
@@ -440,8 +409,15 @@ pub fn sync(root: &Path, skill: &Path, opt: &Options) -> Result<()> {
             if !path.try_exists()? {
                 continue;
             }
-            let actual = hash(&fs::read(path)?);
-            if previous.get(name).is_some_and(|d| *d == actual) || known.contains(&actual) {
+            let actual = hash(&fs::read(&path)?);
+            if domain::retire(
+                existing,
+                LOCAL.contains(&name.as_str()),
+                files.contains_key(name),
+                path.is_file(),
+                previous.get(name).is_some_and(|d| *d == actual),
+                known.contains(&actual),
+            ) {
                 changes.push(name.clone())
             } else {
                 conflicts.push(name.clone())

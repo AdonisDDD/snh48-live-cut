@@ -56,7 +56,16 @@ fn select(db: &mut Connection, uid: i64, kind: &str, name: &str) -> Result<()> {
         "UPDATE member_designs SET is_default=1 WHERE member_id=? AND kind=? AND name=?",
         params![uid, kind, name],
     )?;
-    ensure!(changed == 1, "该成员在当前类型下没有这项创意，已保留原选择");
+    let (actual, ty, n, selected): (i64, String, usize, String) = tx.query_row(
+        "SELECT coalesce(min(member_id),0),coalesce(min(kind),''),count(*),coalesce(min(name),'')
+         FROM member_designs WHERE member_id=? AND kind=? AND is_default=1",
+        params![uid, kind],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    ensure!(
+        domain::default_design(uid, actual, ty == kind, n, changed == 1 && selected == name),
+        "该成员在当前类型下没有这项创意，已保留原选择"
+    );
     tx.commit()?;
     Ok(())
 }
@@ -113,4 +122,38 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
         )?
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn different_members_and_programs_keep_their_own_choices() -> Result<()> {
+        let root = Path::new(ROOT)
+            .join(".tmp")
+            .join(Uuid::new_v4().to_string());
+        let mut db = open(&root)?;
+        seed(&db, 7, "live", "初版", "原始")?;
+        seed(&db, 7, "live", "重读", "不应覆盖")?;
+        save(&db, 7, "radio", "初版", "电台版")?;
+        save(&db, 8, "live", "初版", "其他成员")?;
+        save(&db, 7, "live", "新作", "新方向")?;
+        assert_eq!(active(&db, 7, "live")?.unwrap()["idea"], "原始");
+        select(&mut db, 7, "live", "新作")?;
+        save(&db, 7, "live", "新作", "更新")?;
+        assert!(select(&mut db, 7, "live", "不存在").is_err());
+        assert!(save(&db, 7, "live", "", "空名").is_err());
+        assert!(kind("other").is_err());
+        drop(db);
+        let db = open(&root)?;
+        assert_eq!(active(&db, 7, "live")?.unwrap()["idea"], "更新");
+        assert_eq!(active(&db, 7, "radio")?.unwrap()["idea"], "电台版");
+        assert_eq!(active(&db, 8, "live")?.unwrap()["idea"], "其他成员");
+        assert!(active(&db, 8, "radio")?.is_none());
+        assert_eq!(list(&db, 7)?.len(), 3);
+        drop(db);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 }

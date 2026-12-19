@@ -1,4 +1,5 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-exec sh .tools/snh48-live-cut/scripts/uploader/build.sh "$@"
+skill=$(./idolcut --skill-dir)
+exec sh "$skill/scripts/uploader/build.sh" "$@"

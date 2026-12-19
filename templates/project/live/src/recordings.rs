@@ -1,5 +1,5 @@
 use super::*;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 pub fn open(root: &Path) -> Result<Connection> {
     fs::create_dir_all(root.join("data"))?;
@@ -31,7 +31,30 @@ pub fn remember(db: &Connection, row: &Live, name: &str, file: &str) -> Result<(
         row.uid.is_some_and(|v| v > 0) && row.id > 0,
         "缺少有效的成员或直播 ID"
     );
-    let changed=db.execute("INSERT INTO recordings(live_id,member_id,member,started_at,kind,title,duration_sec,filename)
+    let tx = db.unchecked_transaction()?;
+    let old: Option<(i64, String, bool, Option<i64>, bool)> = tx
+        .query_row(
+            "SELECT member_id,started_at,kind='电台',duration_sec,
+          EXISTS(SELECT 1 FROM manual_sources WHERE live_id=recordings.live_id)
+         FROM recordings WHERE live_id=?",
+            [row.id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    if let Some((owner, start, radio, seconds, manual)) = old {
+        ensure!(
+            domain::replay_consistent(
+                owner,
+                row.uid.unwrap(),
+                DateTime::parse_from_rfc3339(&start)? == row.start,
+                radio == row.radio,
+                seconds.zip(row.seconds).is_none_or(|(a, b)| a == b),
+                manual
+            ),
+            "回放身份、时间、类型或时长冲突，或该 ID 已登记手工原件，保留旧记录"
+        );
+    }
+    let changed=tx.execute("INSERT INTO recordings(live_id,member_id,member,started_at,kind,title,duration_sec,filename)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
         ON CONFLICT(live_id) DO UPDATE SET member=excluded.member,
         title=excluded.title,duration_sec=coalesce(excluded.duration_sec,duration_sec),
@@ -42,6 +65,7 @@ pub fn remember(db: &Connection, row: &Live, name: &str, file: &str) -> Result<(
         "直播 ID {} 与已登记的成员不一致，停止处理",
         row.id
     );
+    tx.commit()?;
     Ok(())
 }
 
@@ -156,6 +180,14 @@ pub fn report(root: &Path, member: &profile::Member) -> Result<()> {
         if exported > 0 {
             println!("已本地导出 {exported} 次，独立于投稿进度");
         }
+        let mut dirs = db.prepare(
+            "SELECT folder FROM local_tasks WHERE member_id=? AND live_id=? ORDER BY rowid",
+        )?;
+        for dir in dirs.query_map(params![member.id, id], |r| r.get::<_, String>(0))? {
+            let folder = dir?;
+            println!("本地任务 export status {folder}");
+            reply::append("local_tasks", json!({"live_id":id,"folder":folder}));
+        }
         let mut plans = db.prepare(
             "SELECT batch,plan FROM batch_jobs WHERE member_id=? AND live_id=? AND closed=0",
         )?;
@@ -267,4 +299,102 @@ pub fn single(root: &Path, key: &str, id: &str) -> Result<()> {
     println!("{data}");
     reply::put(data);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completed_without_source_survives_migration_and_relisting() -> Result<()> {
+        let root = Path::new(ROOT)
+            .join(".tmp")
+            .join(Uuid::new_v4().to_string());
+        let db = open(&root)?;
+        let mut row = Live {
+            id: 42,
+            uid: Some(7),
+            start: DateTime::parse_from_rfc3339("2026-12-11T21:00:00+08:00")?,
+            team: "Team".into(),
+            radio: true,
+            title: "测试".into(),
+            seconds: None,
+        };
+        remember(&db, &row, "甲", "a.mp4")?;
+        row.radio = false;
+        assert!(remember(&db, &row, "甲", "b.mp4").is_err());
+        row.radio = true;
+        assert!(needs_download(&db, 7, row.id)?);
+        db.execute_batch(
+            "ALTER TABLE recordings ADD COLUMN file_hash TEXT;
+             ALTER TABLE recordings ADD COLUMN size_bytes INTEGER;
+             ALTER TABLE recordings ADD COLUMN mtime_ns INTEGER;
+             CREATE UNIQUE INDEX recording_hash ON recordings(file_hash);
+             UPDATE recordings SET edit_status='done', file_hash='old',edited_at='2026-12-18';",
+        )?;
+        drop(db);
+        let db = open(&root)?;
+        work::migrate(&db)?;
+        remember(&db, &row, "甲", "b.mp4")?;
+        assert_eq!(refresh(&db, &root, 7, row.id)?, "missing");
+        assert!(!needs_download(&db, 7, row.id)?);
+        assert_eq!(
+            db.query_row("SELECT edited_at FROM recordings", [], |r| r
+                .get::<_, String>(0))?,
+            "2026-12-18"
+        );
+        assert_eq!(db.query_row("SELECT count(*) FROM pragma_table_info('recordings') WHERE name IN ('file_hash','mtime_ns','size_bytes')",[],|r|r.get::<_,i64>(0))?,0);
+        assert_eq!(
+            db.query_row("SELECT file_hash FROM legacy_recording_identity", [], |r| r
+                .get::<_, String>(0))?,
+            "old"
+        );
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+            2
+        );
+        row.id += 1;
+        remember(&db, &row, "甲", "c.mp4")?;
+        assert!(needs_download(&db, 7, row.id)?);
+        db.execute(
+            "UPDATE recordings SET edit_status='skipped' WHERE live_id=?",
+            [row.id.to_string()],
+        )?;
+        assert!(!needs_download(&db, 7, row.id)?);
+        drop(db);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn member_conflict_cannot_transfer_a_recording() -> Result<()> {
+        let root = Path::new(ROOT)
+            .join(".tmp")
+            .join(Uuid::new_v4().to_string());
+        let db = open(&root)?;
+        let mut row = Live {
+            id: 42,
+            uid: Some(1),
+            start: DateTime::parse_from_rfc3339("2026-12-11T21:00:00+08:00")?,
+            team: "Team".into(),
+            radio: false,
+            title: "测试".into(),
+            seconds: None,
+        };
+        remember(&db, &row, "同名", "a.mp4")?;
+        row.uid = Some(2);
+        assert!(remember(&db, &row, "同名", "b.mp4").is_err());
+        assert!(needs_download(&db, 2, 42).is_err());
+        assert!(refresh(&db, &root, 2, 42).is_err());
+        assert!(mark(&db, 2, 42, "failed", None).is_err());
+        assert!(needs_download(&db, 1, 42)?);
+        assert_eq!(
+            db.query_row("SELECT filename FROM recordings", [], |r| r
+                .get::<_, String>(0))?,
+            "a.mp4"
+        );
+        drop(db);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 }

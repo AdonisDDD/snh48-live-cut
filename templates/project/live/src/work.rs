@@ -138,7 +138,7 @@ pub fn change(
     m: &Member,
     id: i64,
     action: &str,
-    out: Option<&str>,
+    reason: Option<&str>,
 ) -> Result<()> {
     let key = id.to_string();
     ensure!(
@@ -149,7 +149,7 @@ pub fn change(
         )?,
         "素材不属于当前成员"
     );
-    if !matches!(action, "fail" | "reset") {
+    if action != "reset" {
         ensure!(
             recordings::refresh(db, root, m.id, id)? == "downloaded",
             "原片缺失或校验失败"
@@ -157,22 +157,14 @@ pub fn change(
     }
     let next = match action {
         "review" => "review",
-        "start" => "editing",
-        "done" => "done",
-        "fail" => "failed",
         "skip" => "skipped",
         "reset" => "pending",
-        _ => bail!("可用操作 review/start/done/fail/skip/reset"),
+        _ => bail!("可用操作 review、skip 或 reset --confirmed 原因"),
     };
     ensure!(
-        out.is_some() == matches!(action, "done" | "reset"),
+        reason.is_some() == (action == "reset"),
         "重做须明确授权并附 --confirmed 原因"
     );
-    let reason = out;
-    let out = out.filter(|_| action == "done");
-    if let Some(dir) = out {
-        ensure!(root.join(dir).is_dir(), "成片目录不存在");
-    }
     // 直接跳过和保存首份方案串行生效，避免在已跳过的场次上留下待制作项。
     let tx = db.unchecked_transaction()?;
     if action == "skip"
@@ -224,9 +216,12 @@ pub fn change(
         );
         tx.execute("INSERT INTO redo_history SELECT member_id,live_id,edit_status,edited_at,?,? FROM recordings WHERE member_id=? AND live_id=?",params![reason,ledger::now(),m.id,key])?;
     }
-    let changed=tx.execute("UPDATE recordings SET edit_status=?1,edited_at=CASE WHEN ?1 IN ('done','skipped') THEN datetime('now') END,output_dir=?2
- WHERE live_id=?3 AND member_id=?4 AND edit_status=?5",
- params![next,out,key,m.id,from])?;
+    let changed = tx.execute(
+        "UPDATE recordings SET edit_status=?1,
+         edited_at=CASE WHEN ?1='skipped' THEN datetime('now') END,output_dir=NULL
+         WHERE live_id=?2 AND member_id=?3 AND edit_status=?4",
+        params![next, key, m.id, from],
+    )?;
     ensure!(changed == 1, "已有处理记录或状态不允许，停止重复处理");
     tx.commit()?;
     Ok(())
@@ -254,13 +249,18 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
     }
     let db = recordings::open(root)?;
     let m = match args {
+        [cmd, key, flag, ..] if cmd == "color" && flag == "--name" => profile::resolve(root, key)?,
         [cmd, key] if cmd == "member" || cmd == "color" => profile::resolve(root, key)?,
         [cmd, key] if cmd == "use" => profile::resolve(root, key)?,
         _ => profile::current(root)?,
     };
-    reply::put(json!({"member_id":m.id.to_string(),"name":m.name,"team":m.team,"group":m.group}));
+    reply::put(
+        json!({"member_id":m.id.to_string(),"name":m.name,"team":m.team,"group":m.group,"mode":profile::mode(&db,m.id)?}),
+    );
     match args {
-        [cmd, _] if cmd == "use" => {}
+        [cmd, _] if cmd == "use" => {
+            ensure!(domain::update_host(m.id, None, true), "成员 ID 无效");
+        }
         [cmd] if cmd == "queue" => {
             let mut stmt = db.prepare(
                 "SELECT p.live_id,p.bvid,p.title,coalesce(nullif(p.reason,''),'平台未提供原因'),
@@ -282,16 +282,26 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
                 );
             }
         }
-        [cmd, _] if cmd == "member" => {
-            if profile::palette_info(root, &m)?.value.is_none() {
-                profile::choose(root, &m)?;
-            } else {
-                reply::put(json!({"outcome":"reused"}));
+        [cmd, _, rest @ ..] if (cmd == "member" && rest.is_empty()) || cmd == "color" => {
+            match rest {
+                [] if cmd == "member" && profile::palette_info(root, &m)?.value.is_some() => {
+                    reply::put(json!({"outcome":"reused"}))
+                }
+                [] => profile::choose(root, &m)?,
+                [flag, names @ ..] if flag == "--name" && !names.is_empty() => {
+                    profile::by_name(root, &m, names)?
+                }
+                _ => bail!("请点选或提供 --name 色名"),
             }
-        }
-        [cmd, _] if cmd == "color" => {
-            profile::choose(root, &m)?;
-            reply::put(json!({"palette":profile::palette_info(root,&m)?.value}));
+            let value = profile::palette_info(root, &m)?.value;
+            let active = profile::current_id(root)
+                .ok()
+                .and_then(|id| id.parse().ok());
+            if domain::update_host(m.id, active, false) {
+                profile::publish(root, &m, &db)?;
+            }
+            println!("{}（{}）配色 {}", m.name, m.id, json!(value));
+            reply::put(json!({"palette":value}));
             return Ok(());
         }
         [cmd, id, action, version, flag, no, opt, text]
@@ -313,7 +323,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
                 text,
             )?;
             reply::put(json!({"revision":rev.number,"plan":rev.path,"next":"render_next"}));
-            return pipeline::render(root, &db, &m, &rev.path, true);
+            return pipeline::render(root, &db, &m, &rev.path);
         }
         [cmd, id, action, version, flag]
             if cmd == "cut" && action == "publish" && flag == "--advance" =>
@@ -323,7 +333,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
                 p.phase == "review" && p.version() == version,
                 "待复核版本不匹配"
             );
-            cut::submit(root, &db, m.id, id.parse()?, &p, true)?;
+            cut::submit(root, &db, m.id, id.parse()?, &p, true, None)?;
             return profile::publish(root, &m, &db);
         }
         [cmd, id, action, version, flag]
@@ -379,11 +389,32 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
             };
             return pipeline::analyze(root, &db, &m, number);
         }
-        [cmd, flag, path]
-            if (cmd == "render" && flag == "--next")
-                || (cmd == "export" && flag == "--local-only") =>
+        [cmd, path, target, flags @ ..]
+            if cmd == "workflow"
+                && (flags.is_empty()
+                    || flags == ["--publish-all"]
+                    || flags == ["--publish-all", "--reauthorize"]) =>
         {
-            if flag == "--next" && path.parse::<i64>().is_ok() {
+            return pipeline::workflow(
+                root,
+                &db,
+                &m,
+                path,
+                target,
+                !flags.is_empty(),
+                flags.len() == 2,
+            );
+        }
+        [cmd, flag, path, rest @ ..] if cmd == "export" && flag == "--local-only" => {
+            return local::run(root, &db, &m, path, rest);
+        }
+        [cmd, action, folder, rest @ ..]
+            if cmd == "export" && matches!(action.as_str(), "status" | "review" | "close") =>
+        {
+            return local::status(root, &db, &m, action, folder, rest);
+        }
+        [cmd, flag, path] if cmd == "render" && flag == "--next" => {
+            if path.parse::<i64>().is_ok() {
                 let file = ledger::Job {
                     db: &db,
                     root,
@@ -393,9 +424,9 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
                 .batch()?
                 .plan
                 .context("缺少方案")?;
-                return pipeline::render(root, &db, &m, &file, true);
+                return pipeline::render(root, &db, &m, &file);
             }
-            return pipeline::render(root, &db, &m, path, flag == "--next");
+            return pipeline::render(root, &db, &m, path);
         }
         [cmd] if cmd == "color" => profile::choose(root, &m)?,
         [cmd, id, file] if cmd == "register" => {
@@ -427,23 +458,12 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
                 !rest.is_empty(),
             )?
         }
-        [cmd, id, action, rest @ ..]
-            if cmd == "job"
-                && rest.is_empty()
-                && matches!(action.as_str(), "review" | "skip" | "reset") =>
-        {
-            change(
-                &db,
-                root,
-                &m,
-                id.parse()?,
-                action,
-                rest.first().map(String::as_str),
-            )?;
+        [cmd, id, action] if cmd == "job" && matches!(action.as_str(), "review" | "skip") => {
+            change(&db, root, &m, id.parse()?, action, None)?;
             return profile::publish(root, &m, &db);
         }
         _ => bail!(
-            "用法：use 姓名或ID | queue | member 姓名或ID | color（点选） | register 直播ID 文件名 类型 时间 | job 直播ID 操作 [目录]"
+            "用法：use 姓名或ID | queue | member 姓名或ID | color（点选） | register 直播ID 文件名 类型 时间 | job 直播ID review、skip 或 reset --confirmed 原因"
         ),
     }
     let palette = profile::palette_info(root, &m)?;
@@ -470,4 +490,114 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
     let fresh:i64=db.query_row("SELECT count(*) FROM recordings WHERE member_id=? AND status='downloaded' AND edit_status='pending'",[m.id],|r|r.get(0))?;
     println!("可开始分析 {fresh} 场");
     profile::publish(root, &m, &db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn member_isolation_and_dedup() -> Result<()> {
+        let root = Path::new(ROOT)
+            .join(".tmp")
+            .join(Uuid::new_v4().to_string());
+        fs::create_dir_all(root.join("Source"))?;
+        let db = recordings::open(&root)?;
+        let members = Connection::open(root.join("data/members.sqlite3"))?;
+        members.execute_batch(include_str!("../../../roster/src/members.sql"))?;
+        for (id, name) in [(1, "甲"), (2, "乙"), (3, "乙")] {
+            members.execute(
+                "INSERT INTO members VALUES(?,?)",
+                params![
+                    id,
+                    json!({"id":id,"ownerName":name,"groupName":"集团","isInGroup":true})
+                        .to_string()
+                ],
+            )?;
+        }
+        let colors = Connection::open(root.join("data/support_colors.sqlite3"))?;
+        colors.execute_batch("CREATE TABLE support_colors(member TEXT PRIMARY KEY,color_name,official_hex,on_light,on_dark,underline,paper,source);
+ INSERT INTO support_colors VALUES('甲','蓝','#123456','#123456','#123456','#123456','#123456','用户指定');")?;
+        drop(colors);
+        let a = profile::resolve(&root, "甲")?;
+        assert!(profile::resolve(&root, "乙").is_err());
+        let b = profile::resolve(&root, "2")?;
+        let old = profile::palette_info(&root, &a)?;
+        assert!(old.value.is_none());
+        assert_eq!(old.notice, Some("需重新点选应援色"));
+        assert!(profile::palette_info(&root, &a)?.value.is_none());
+        let empty = profile::palette_info(&root, &b)?;
+        assert!(empty.value.is_none() && empty.notice.is_none());
+        profile::save_selection(&root, &b, &["24".into(), "18".into()])?;
+        assert_eq!(
+            profile::palette_info(&root, &b)?.value.unwrap()["ordered"][1]["hex"],
+            "#FF69B4"
+        );
+        assert!(profile::save_selection(&root, &b, &["#000000".into()]).is_err());
+        assert!(
+            profile::palette_info(&root, &profile::resolve(&root, "3")?)?
+                .value
+                .is_none()
+        );
+        profile::publish(&root, &b, &db)?;
+        assert_eq!(profile::current(&root)?.id, 2);
+        let src = root.join("Source/a.mp4");
+        ensure!(
+            Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-n",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=duration=0.2"
+                ])
+                .arg(&src)
+                .status()?
+                .success(),
+            "fixture"
+        );
+        let date = "2026-01-01T00:00:00+08:00";
+        register(&root, &db, &a, 42, "a.mp4", ("电台", date), false)?;
+        assert!(register(&root, &db, &a, 42, "a.mp4", ("视频", date), false).is_err());
+        assert_eq!(
+            db.query_row("SELECT kind FROM recordings", [], |r| r.get::<_, String>(0))?,
+            "电台"
+        );
+        let id = db
+            .query_row("SELECT live_id FROM recordings", [], |r| {
+                r.get::<_, String>(0)
+            })?
+            .parse::<i64>()?;
+        let job = |cmd: &str| change(&db, &root, &a, id, cmd, None);
+        assert!(change(&db, &root, &b, id, "review", None).is_err());
+        job("review")?;
+        for retired in ["start", "done", "fail"] {
+            assert!(job(retired).is_err());
+        }
+        // A completed recording normally comes from the per-clip workflow.
+        db.execute(
+            "UPDATE recordings SET edit_status='done' WHERE member_id=? AND live_id=?",
+            params![a.id, id.to_string()],
+        )?;
+        fs::rename(&src, root.join("Source/b.mp4"))?;
+        register(&root, &db, &a, 42, "b.mp4", ("电台", date), false)?;
+        assert!(register(&root, &db, &b, 42, "b.mp4", ("电台", date), false).is_err());
+        assert!(job("review").is_err());
+        assert_eq!(db.query_row("SELECT count(*) FROM recordings WHERE edit_status='done' AND source_path='Source/b.mp4'",[],|r|r.get::<_,i64>(0))?,1);
+        assert!(job("reset").is_err());
+        change(&db, &root, &a, id, "reset", Some("用户明确要求重剪"))?;
+        assert_eq!(
+            db.query_row("SELECT prior FROM redo_history", [], |r| r
+                .get::<_, String>(0))?,
+            "done"
+        );
+        job("skip")?;
+        assert!(job("review").is_err());
+        drop(db);
+        drop(members);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 }

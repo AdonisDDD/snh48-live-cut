@@ -27,27 +27,7 @@ pub fn defer(db: &Connection, bv: &str) -> Result<()> {
             && post["state"] == "waiting",
         "退稿与当前条目不符"
     );
-    let clip = post["clip_id"].as_str().context("缺少条目")?;
-    db.execute(
-        "UPDATE candidates SET state='posted' WHERE clip_id=?",
-        [clip],
-    )?;
-    let repair = exists(
-        db,
-        "SELECT 1 FROM rejection_decisions WHERE replacement=?",
-        [clip],
-    )?;
-    let next = domain::advance(p.ordinal, p.total, repair);
-    if next == 0 {
-        db.execute(
-            "DELETE FROM cut_progress WHERE member_id=? AND live_id=?",
-            params![member, live],
-        )?;
-        db.execute("UPDATE recordings SET edit_status='done',edited_at=datetime('now') WHERE member_id=? AND live_id=?",params![member,live])?;
-    } else {
-        db.execute("UPDATE cut_progress SET ordinal=?,phase='ready',bvid=NULL,published=? WHERE member_id=? AND live_id=?",params![next,n,member,live])?;
-    }
-    Ok(())
+    cut::finish(db, member, live.parse()?, &p, Some(n))
 }
 pub fn decide(db: &Connection, root: &Path, member: i64, bv: &str, action: &str) -> Result<()> {
     let (live,batch,pos,id,version,prior,replacement):(String,String,Option<usize>,String,String,Option<String>,Option<String>)=db.query_row("SELECT p.live_id,c.batch,c.position,p.clip_id,p.version,d.action,d.replacement FROM posts p JOIN candidates c USING(clip_id) LEFT JOIN rejection_decisions d USING(version) WHERE bvid=? AND p.member_id=? AND p.state='rejected' AND p.error IS NULL",params![bv,member],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).context("未找到当前成员身份已核实的退稿")?;
