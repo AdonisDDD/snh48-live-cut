@@ -53,7 +53,7 @@ pub struct Bucket {
     pub chunk_size: usize,
     auth: String,
     endpoint: String,
-    biz_id: usize,
+    pub(super) biz_id: usize,
     upos_uri: String,
 }
 

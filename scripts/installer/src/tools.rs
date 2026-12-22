@@ -37,7 +37,18 @@ fn compile(dir: &Path, name: &str, online: bool, native: Option<&Path>) -> Resul
         );
     }
     if name == "upload" {
-        cargo.env("CARGO_PROFILE_DEV_DEBUG", "0");
+        let key = Command::new("sh")
+            .arg(dir.join("build.sh"))
+            .arg("--source-key")
+            .output()?;
+        ensure!(
+            key.status.success() && !key.stdout.is_empty(),
+            "无法核实投稿源码"
+        );
+        cargo.env("CARGO_PROFILE_DEV_DEBUG", "0").env(
+            "IDOLCUT_SOURCES",
+            std::str::from_utf8(&key.stdout)?.trim_end(),
+        );
     }
     ensure!(
         cargo.status()?.success(),
@@ -70,7 +81,7 @@ pub fn build(skill: &Path, online: bool, uploader: bool, dev: bool) -> Result<()
             .arg("--permit-version")
             .output()?;
         ensure!(
-            probe.status.success() && probe.stdout == b"upload-v2\n",
+            probe.status.success() && probe.stdout == b"upload-v3+nav+stages\n",
             "投稿工具授权协议不兼容"
         );
         ensure!(

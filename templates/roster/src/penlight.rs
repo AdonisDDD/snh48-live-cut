@@ -1,5 +1,7 @@
 // 名册与制作入口只按同一份色卡的主色值精确查找。
-pub fn swatches(table: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+pub type Swatch<'a> = (&'a str, &'a str, &'a str);
+
+pub fn swatches(table: &str) -> impl Iterator<Item = Swatch<'_>> {
     table.lines().skip(1).filter_map(|line| {
         let mut fields = line.split(',');
         Some((fields.next()?, fields.next()?, fields.nth(1)?))
@@ -14,7 +16,7 @@ pub fn primary_id<'a>(table: &'a str, hex: &str) -> Result<&'a str, &'static str
         .ok_or("需重新点选应援色")
 }
 
-pub fn selection(codes: &[String]) -> Option<Vec<(&'static str, &'static str, &'static str)>> {
+pub fn selection(codes: &[String]) -> Option<Vec<Swatch<'static>>> {
     let rows = swatches(super::PALETTE).collect::<Vec<_>>();
     let order = codes
         .iter()
@@ -29,7 +31,7 @@ pub fn ordered(
     db: &rusqlite::Connection,
     member: i64,
     hex: &str,
-) -> rusqlite::Result<Result<Vec<(&'static str, &'static str, &'static str)>, &'static str>> {
+) -> rusqlite::Result<Result<Vec<Swatch<'static>>, &'static str>> {
     use rusqlite::OptionalExtension;
     let Ok(id) = primary_id(super::PALETTE, hex) else {
         return Ok(Err("需重新点选应援色"));

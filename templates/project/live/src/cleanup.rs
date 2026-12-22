@@ -19,35 +19,43 @@ struct Decision {
     posted: bool,
 }
 fn decisions(job: Job, batch: &str) -> Result<HashMap<String, Decision>> {
-    let mut stmt=job.db.prepare(
+    let current: BTreeSet<String> = ledger::rows(job.db,
+        "SELECT p.* FROM candidates c JOIN posts p USING(clip_id) WHERE c.batch=? AND c.member_id=? AND c.live_id=?",
+        params![batch,job.member,job.live])?.into_iter()
+        .filter(|p| audit::edit_state(job.db,job.root,p).1)
+        .map(|p| p["version"].as_str().context("缺少稿件版本").map(str::to_owned))
+        .collect::<Result<_>>()?;
+    let mut stmt = job.db.prepare(
         "SELECT c.clip_id,c.state,d.action,d.replacement,p.zone_ok,p.statement_ok,p.season_ok,
-         p.state AS moderation,p.public_ok,p.error IS NOT NULL AS failed,p.version IS NOT NULL AS has_post
+         p.state AS moderation,p.public_ok,p.error IS NOT NULL AS failed,p.version AS post_version
          FROM candidates c LEFT JOIN posts p USING(clip_id)
          LEFT JOIN rejection_decisions d ON d.version=p.version
-         WHERE c.batch=? AND c.member_id=? AND c.live_id=?")?;
+         WHERE c.batch=? AND c.member_id=? AND c.live_id=?",
+    )?;
     let rows = stmt.query_map(params![batch, job.member, job.live], |r| {
-        let state: String = r.get(1)?;
+        let id: String = r.get("clip_id")?;
+        let state: String = r.get("state")?;
         let posted = state == "posted";
         let rejected = r.get::<_, Option<String>>("moderation")?.as_deref() == Some("rejected");
-        let failed = r.get::<_, bool>("failed")?;
-        let action = r.get::<_, Option<String>>(2)?;
-        let discard = domain::disposable(
-            matches!(state.as_str(), "skipped" | "removed"),
-            r.get("has_post")?,
+        let action = r.get::<_, Option<String>>("action")?;
+        let next: Option<String> = r.get("replacement")?;
+        let version: Option<String> = r.get("post_version")?;
+        let input = domain::ReleaseInput {
+            discarded: matches!(state.as_str(), "skipped" | "removed"),
+            has_post: version.is_some(),
             rejected,
-            action.as_deref() == Some("abandon"),
-            failed,
-        );
-        let next: Option<String> = r.get(3)?;
-        let invalid_edge = next.is_some() && (!rejected || failed || !posted);
-        let blocked = invalid_edge || (action.is_some() && !rejected);
+            decision: action.is_some(),
+            abandoned: action.as_deref() == Some("abandon"),
+            replacement: next.is_some(),
+            current: version.as_ref().is_none_or(|v| current.contains(v)),
+        };
+        let (follow, settled) = domain::release_node(domain::Publication::read(r, posted)?, input);
         Ok((
-            r.get(0)?,
+            id,
             Decision {
-                next: if blocked { None } else { next },
+                next: if follow { next } else { None },
                 posted,
-                settled: !blocked
-                    && domain::settled(discard, domain::Publication::read(r, posted)?),
+                settled,
             },
         ))
     })?;
@@ -73,6 +81,27 @@ fn decisions(job: Job, batch: &str) -> Result<HashMap<String, Decision>> {
     }
     Ok(items.into_iter().collect())
 }
+#[test]
+fn stale_initial_flags_cannot_release_a_clip_with_missing_edit_evidence() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let (db, _) = ledger::sample_post(d.path())?;
+    let job = Job {
+        db: &db,
+        root: d.path(),
+        member: 7,
+        live: "42",
+    };
+    assert!(decisions(job, "B")?["a"].settled);
+    db.execute(
+        "INSERT INTO edit_checks SELECT bvid,'missing',0 FROM posts",
+        [],
+    )?;
+    assert!(!decisions(job, "B")?["a"].settled);
+    db.execute("UPDATE edit_checks SET verified=1", [])?;
+    assert!(!decisions(job, "B")?["a"].settled);
+    Ok(())
+}
+
 use domain::Retention;
 fn remove(
     job: Job,
@@ -140,6 +169,7 @@ fn remove(
     let linked = present && path.symlink_metadata()?.nlink() > 1;
     let mut local_dependency = false;
     if matches!(f.role.as_str(), "source" | "transcript") {
+        local_dependency = watch::protecting(job)?;
         for t in ledger::rows(
             db,
             "SELECT state FROM local_tasks WHERE member_id=? AND live_id=?",
@@ -347,7 +377,16 @@ fn remove_checked(job: Job, batch: &str, f: &File, path: &Path, present: bool) -
     let staging = safe(root, &stage)?;
     let dest = ledger::parent(root, &staging)?;
     let name = staging.file_name().context("隔离路径缺失")?;
-    if present {
+    let action = domain::files::recover(
+        present,
+        staging.try_exists()?,
+        present && identity(path)? == f.identity,
+    )
+    .context("原件或隔离位置已变化")?;
+    if matches!(action, domain::files::Action::Done) {
+        return Ok(());
+    }
+    if matches!(action, domain::files::Action::Stage) {
         let parent = ledger::parent(root, path)?;
         ensure!(
             identity(path)? == f.identity && !staging.try_exists()?,
@@ -363,12 +402,16 @@ fn remove_checked(job: Job, batch: &str, f: &File, path: &Path, present: bool) -
     }
     if staging.try_exists()? {
         // rename may change ctime. Device, inode, length, mtime and bytes must match.
-        let stamp = identity(&staging)?;
+        let stamp = ledger::fingerprint(&staging)?;
         ensure!(
-            stamp.rsplit_once(':').map(|t| t.0) == f.identity.rsplit_once(':').map(|t| t.0)
-                && ledger::digest(&staging)? == sha
-                && identity(&staging)? == stamp
-                && !path.try_exists()?,
+            domain::files::unlink(
+                f.identity.rsplit_once(':').map(|t| t.0),
+                &stamp,
+                &sha,
+                &ledger::digest(&staging)?,
+                &identity(&staging)?,
+                path.try_exists()?
+            ),
             "隔离文件身份异常，原样保留 {stage}"
         );
         unlinkat(&dest, name, AtFlags::empty())?;
@@ -394,12 +437,30 @@ pub fn preview_id(db: &Connection, root: &Path, member: i64, batch: &str) -> Res
         "批次不属于当前成员"
     );
     let mut state = vec![json!([member, batch])];
+    for p in ledger::rows(
+        db,
+        "SELECT p.* FROM candidates c JOIN posts p USING(clip_id) WHERE c.batch=? ORDER BY p.bvid",
+        [batch],
+    )? {
+        state.push(json!([
+            p["bvid"],
+            p["target"],
+            audit::edit_state(db, root, &p)
+        ]));
+    }
     for sql in [
+        "SELECT e.* FROM edit_checks e JOIN posts p USING(bvid) JOIN candidates c USING(clip_id) WHERE c.batch=? ORDER BY e.bvid,e.receipt",
+        "SELECT e.* FROM edition_proofs e JOIN posts p USING(bvid) JOIN candidates c USING(clip_id) WHERE c.batch=? ORDER BY e.bvid,e.receipt",
+        "SELECT e.* FROM edit_bindings e JOIN posts p USING(bvid) JOIN candidates c USING(clip_id) WHERE c.batch=? ORDER BY e.bvid,e.cid",
         "SELECT b.*,r.edit_status,r.output_dir,r.source_path,p.phase FROM batch_jobs b JOIN recordings r USING(member_id,live_id) LEFT JOIN cut_progress p USING(member_id,live_id) WHERE b.batch=? ORDER BY b.live_id",
         "SELECT c.clip_id,c.state,p.version,p.public_ok,p.zone_ok,p.season_ok,p.statement_ok,p.error,p.state AS moderation,d.action,d.replacement FROM candidates c LEFT JOIN posts p USING(clip_id) LEFT JOIN rejection_decisions d ON d.version=p.version WHERE c.batch=? ORDER BY c.clip_id",
         "SELECT d.* FROM dependencies d JOIN batch_jobs j USING(batch,live_id,member_id) WHERE j.closed=0 AND d.path IN (SELECT path FROM generated_files WHERE batch=?) ORDER BY d.batch,d.live_id,d.path",
         "SELECT m.* FROM manual_sources m WHERE m.live_id IN (SELECT live_id FROM batch_jobs WHERE batch=?) ORDER BY m.live_id",
         "SELECT t.* FROM local_tasks t JOIN batch_jobs j USING(member_id,live_id) WHERE j.batch=? ORDER BY t.folder",
+        "SELECT w.source_key,w.generation,w.state_hash FROM watch_tasks w JOIN batch_jobs j USING(member_id,live_id) WHERE j.batch=? ORDER BY w.source_key",
+        "SELECT w.* FROM season_waivers w JOIN posts p USING(version,bvid) JOIN candidates c USING(clip_id) WHERE c.batch=? ORDER BY w.version",
+        "SELECT w.* FROM season_wakes w JOIN posts p USING(version,bvid) JOIN candidates c USING(clip_id) WHERE c.batch=? ORDER BY w.version",
+        "SELECT t.* FROM season_tasks t JOIN posts p USING(bvid) JOIN candidates c USING(clip_id) WHERE c.batch=? ORDER BY t.bvid",
         "SELECT * FROM deletion_intents WHERE batch=? ORDER BY path",
         "SELECT t.* FROM transcripts t JOIN batch_jobs j USING(member_id,live_id) WHERE j.batch=? ORDER BY t.path",
         "SELECT live_id,filename,source_path FROM recordings WHERE filename IN (SELECT substr(path,8) FROM generated_files WHERE batch=?1 AND role='source') OR source_path IN (SELECT path FROM generated_files WHERE batch=?1) ORDER BY live_id",

@@ -4,7 +4,6 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::io::{ErrorKind, Read};
-use std::ops::DerefMut;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -24,9 +23,6 @@ pub struct VideoStream {
 
 impl VideoStream {
     pub fn with_capacity(file: std::fs::File, capacity: usize) -> Self {
-        // self.capacity = capacity;
-        // self.buffer = vec![0u8; capacity];
-        // self.buf = BytesMut::with_capacity(capacity);
         VideoStream {
             capacity,
             buffer: vec![0u8; capacity],
@@ -36,14 +32,23 @@ impl VideoStream {
 
     pub fn read(&mut self) -> io::Result<Option<Bytes>> {
         let mut len = 0;
-        let mut buf = self.buffer.deref_mut();
-        while !buf.is_empty() {
-            match self.file.read(buf) {
-                Ok(0) => break,
+        if self.buffer.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "empty chunk buffer",
+            ));
+        }
+        loop {
+            match self.file.read(&mut self.buffer[len..]) {
                 Ok(n) => {
-                    let tmp = buf;
-                    len += n;
-                    buf = &mut tmp[n..];
+                    let (end, done) = crate::chunks::advance(self.buffer.len(), len, n)
+                        .ok_or_else(|| {
+                            io::Error::new(ErrorKind::InvalidData, "invalid read count")
+                        })?;
+                    len = end;
+                    if done {
+                        break;
+                    }
                 }
                 Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
@@ -93,6 +98,12 @@ impl VideoFile {
     }
 
     pub fn get_stream(&self, capacity: usize) -> io::Result<VideoStream> {
+        if capacity == 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "empty chunk buffer",
+            ));
+        }
         Ok(VideoStream::with_capacity(self.file.try_clone()?, capacity))
     }
 }

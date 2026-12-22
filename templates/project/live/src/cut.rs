@@ -1,36 +1,84 @@
 // 逐条复核。每场只有一个游标，剪点、文案和字幕不进库。
-// 跨网络请求先落 submitting，崩溃后必须与创作中心对账。
+// 外层 submitting 保持互斥，恢复依据来自单次许可和持久化的提交边界。
 use super::*;
 use domain::Phase;
 use profile::Member;
+#[path = "../../../../scripts/domain/schema.rs"]
+mod schema;
 impl Phase {
     pub fn parse(s: &str) -> Result<Phase> {
-        Ok(match s {
-            "ready" => Phase::Ready,
-            "rendering" => Phase::Rendering,
-            "review" => Phase::Review,
-            "submitting" => Phase::Submitting,
-            "posted" => Phase::Posted,
-            _ => bail!("未知制作进度"),
-        })
+        domain::protocol::phase(s).context("未知制作进度")
     }
 }
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(include_str!("ledger.sql"))?;
+    schema::route(
+        db,
+        db.is_autocommit(),
+        |db| {
+            schema::owned(
+                db,
+                |db| {
+                    let tx = db.unchecked_transaction()?;
+                    ensure!(!tx.is_autocommit(), "未进入迁移事务");
+                    Ok(tx)
+                },
+                |tx, sql, column| probe_schema(tx, sql, column),
+                |tx, task| execute_schema(tx, task),
+                |tx| Ok(tx.commit()?),
+            )
+        },
+        probe_schema,
+        execute_schema,
+    )
+}
+
+fn probe_schema(db: &Connection, sql: &str, column: usize) -> Result<bool> {
+    Ok(db.query_row(sql, [], |row| row.get(column))?)
+}
+
+fn execute_schema(db: &Connection, task: schema::Task) -> Result<()> {
+    match task {
+        schema::Task::Sql(sql) => Ok(db.execute_batch(sql)?),
+        schema::Task::Rename => rename_history(db),
+        schema::Task::Restore => restore_history(db),
+    }
+}
+
+// The old UNIQUE(version) allowed no successor even after a proven
+// non-submission. Keep all old attempts and permits, including spent ones.
+fn rename_history(db: &Connection) -> Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS uploader_permits(
+            attempt TEXT PRIMARY KEY REFERENCES submission_attempts(attempt), request_hash TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0);")?;
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS cut_progress(
-        live_id TEXT PRIMARY KEY REFERENCES recordings(live_id),
-        member_id INTEGER NOT NULL UNIQUE,
-        total INTEGER NOT NULL CHECK(total>0),
-        ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 1 AND total),
-        published INTEGER NOT NULL DEFAULT 0,
-        phase TEXT NOT NULL CHECK(phase IN ('ready','rendering','review','submitting','posted')),
-        version TEXT NOT NULL,
-        bvid TEXT,
-        CHECK((phase='posted')=(bvid IS NOT NULL))
-    );",
+        "SAVEPOINT renew_schema;
+            ALTER TABLE submission_attempts RENAME TO previous_attempts;
+            ALTER TABLE uploader_permits RENAME TO previous_permits;",
+    )?;
+    Ok(())
+}
+
+fn restore_history(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "INSERT INTO submission_attempts(attempt,version,uid,started,result,evidence,resolved)
+            SELECT attempt,version,uid,started,result,evidence,resolved FROM previous_attempts;
+            INSERT INTO uploader_permits(attempt,request_hash,consumed)
+            SELECT attempt,request_hash,consumed FROM previous_permits;",
+    )?;
+    ensure!(db.query_one("SELECT (SELECT count(*) FROM pragma_table_info('previous_attempts')) AS attempts,
+            (SELECT count(*) FROM pragma_table_info('previous_permits')) AS permits,
+            (SELECT count(*) FROM sqlite_schema WHERE tbl_name IN ('previous_attempts','previous_permits') AND type IN ('index','trigger') AND sql IS NOT NULL) AS custom,
+            NOT EXISTS(
+            SELECT attempt,version,uid,started,result,evidence,resolved FROM previous_attempts EXCEPT
+            SELECT attempt,version,uid,started,result,evidence,resolved FROM submission_attempts)
+            AND NOT EXISTS(SELECT attempt,request_hash,consumed FROM previous_permits EXCEPT
+            SELECT attempt,request_hash,consumed FROM uploader_permits) AS unchanged",[],|r|Ok(domain::delivery::migrate(
+                r.get("attempts")?,r.get("permits")?,r.get("custom")?,r.get("unchanged")?)))?,"投稿历史迁移核对失败，保留现场");
+    db.execute_batch(
+        "DROP TABLE previous_permits;
+            DROP TABLE previous_attempts;
+            RELEASE renew_schema;",
     )?;
     Ok(())
 }
@@ -210,10 +258,10 @@ pub(crate) fn finish(
     let rejected = rejected_count.is_some();
     let mut verified = false;
     if p.phase == "posted" && !rejected {
-        let checked = tx.query_row("SELECT state AS moderation,public_ok,zone_ok,statement_ok,season_ok,error IS NOT NULL AS failed
+        let checked = tx.query_row("SELECT state AS moderation,public_ok,zone_ok,statement_ok,season_ok,error IS NOT NULL AS failed,
+            EXISTS(SELECT 1 FROM season_tasks t WHERE t.bvid=posts.bvid AND t.target=posts.target AND t.status!='verified') AS deferred
             FROM posts WHERE member_id=? AND live_id=? AND version=? AND bvid=?",
-            params![uid,key,p.version,p.bvid],|r|domain::Publication::read(r,true))?;
-        let checked = domain::checked(&checked);
+            params![uid,key,p.version,p.bvid],|r|Ok(domain::delivery::progress(&domain::Publication::read(r,true)?,r.get("deferred")?)))?;
         verified = checked;
         ensure!(
             domain::transition(p.stage()?, Phase::Ready, false, p.bvid.is_some(), checked),
@@ -252,21 +300,19 @@ pub(crate) fn finish(
             [&p.version],
         )?;
     }
-    let (next, counted) = domain::outcome(
+    let (next, published) = domain::finish_step(
         p.stage()?,
         p.ordinal,
         p.total,
         repair,
-        p.phase == "review",
         p.bvid.is_some(),
         verified,
-        rejected,
+        domain::PriorPosts {
+            published: rejected_count.unwrap_or(p.published),
+            rejected,
+        },
     )
-    .context("回执未核实或结束状态冲突")?;
-    let published = rejected_count
-        .unwrap_or(p.published)
-        .checked_add(usize::from(counted))
-        .context("计数异常")?;
+    .context("回执未核实、结束状态冲突或计数异常")?;
     if next == 0 {
         ensure!(tx.execute("DELETE FROM cut_progress WHERE member_id=? AND live_id=? AND phase=? AND version=?",
             params![uid,key,p.phase,p.version])?==1,"进度已变化");
@@ -325,12 +371,15 @@ pub(crate) fn submit(
     advance_verified: bool,
     run: Option<&posting::DirectRun>,
 ) -> Result<()> {
-    ensure!(p.phase == "review", "状态变化，禁止重投");
-    ensure!(
-        recordings::refresh(db, root, uid, id)? == "downloaded",
-        "原片不可用"
-    );
-    let bv = posting::publish(db, root, uid, &id.to_string(), p.version(), run)?;
+    let retry = p.phase == "submitting";
+    if !retry {
+        ensure!(p.phase == "review", "状态变化，禁止重投");
+        ensure!(
+            recordings::refresh(db, root, uid, id)? == "downloaded",
+            "原片不可用"
+        );
+    }
+    let bv = posting::publish(db, root, uid, &id.to_string(), p.version(), run, retry)?;
     if let Some(bv) = bv {
         if advance_verified {
             let posted = get(db, uid, id)?.context("缺少已投稿状态")?;
@@ -340,7 +389,8 @@ pub(crate) fn submit(
             );
             advance(db, uid, id, &posted)?;
             reply::put(
-                json!({"phase":if posted.ordinal==posted.total{"done"}else{"ready"},"verified":true,"next":"queue"}),
+                json!({"phase":if posted.ordinal==posted.total{"done"}else{"ready"},"archive_verified":true,
+                    "verified":ledger::exists(db,"SELECT 1 FROM posts WHERE bvid=? AND season_ok=1",[&bv])?,"next":"queue"}),
             );
         } else {
             println!("已提交 {bv}，核对结果后用 verified 继续");
@@ -373,11 +423,24 @@ pub fn run(
     }
     let p = get(db, uid, id)?.context("无进行中的逐条任务，先查 queue")?;
     reply::put(json!({"live_id":id.to_string(),"next":"queue"}));
-    if p.phase == "submitting" {
-        reply::put(json!({"next":"reconcile_original_account","version":p.version()}));
+    if p.phase == "submitting"
+        && let Ok(e) = posting::evidence(db, p.version())
+    {
+        let (stage, next) = domain::delivery::advice(e.state());
+        reply::put(json!({"next":next,"delivery":stage,"failure":e.reason,"version":p.version()}));
     }
     let arg = value.unwrap_or_default();
     match action {
+        "restore" | "recover-receipt" if p.phase == "submitting" && arg == p.version() => {
+            posting::restore(
+                db,
+                root,
+                uid,
+                &id.to_string(),
+                arg,
+                action == "recover-receipt",
+            )?;
+        }
         "show" if value.is_none() => {
             if p.phase == "review" {
                 let live = id.to_string();
@@ -398,19 +461,29 @@ pub fn run(
             transition(db, uid, id, &p, Phase::Ready, false)?
         }
         "skip" if p.phase == "review" && arg == p.version => advance(db, uid, id, &p)?,
-        "publish" if p.phase == "review" && arg == p.version => {
+        "publish" | "retry" if domain::delivery::command(action, &p.phase) && arg == p.version => {
             submit(root, db, uid, id, &p, false, None)?
         }
         "unsubmitted" if p.phase == "submitting" && arg == p.version => {
             bail!(
-                "提交结果不明，先按原账号对账。已投稿用 receipt，确认未产生稿件须登记核对依据并重新复核"
+                "先按 queue 核对证据。明确未提交可先用 retry 版本号 --check，提交不明先按原账号对账。"
             )
         }
         "recover" if p.phase == "rendering" && arg == p.version => {
             let dest = ledger::safe(root, p.target())?;
             let found = dest.try_exists()?;
             ensure!(!found || dest.is_dir(), "成片路径被占用，保留现场");
+            let mut eligible = false;
+            let mut owned = false;
             if found {
+                let live = id.to_string();
+                let job = ledger::Job {
+                    db,
+                    root,
+                    member: uid,
+                    live: &live,
+                };
+                let clip = plan::pending_clip(job, p.version(), p.ordinal)?;
                 ledger::produced(
                     db,
                     root,
@@ -421,8 +494,16 @@ pub fn run(
                         version: p.version(),
                     },
                 )?;
+                owned = true;
+                eligible = watch::reviewable(job, &clip)?;
+                if !eligible {
+                    eprintln!("已按完成凭据保留原产物，观看或规则依据不足，退回待修订");
+                    reply::put(json!({"retained_output":true,"watch_revision_required":true}));
+                }
             }
-            rendered(db, uid, id, &p, found)?
+            let review = domain::viewing::recover_review(found, owned, eligible)
+                .context("成片归属未确认")?;
+            rendered(db, uid, id, &p, review)?
         }
         "verified" if p.phase == "posted" && p.bvid.as_deref() == Some(arg) => {
             advance(db, uid, id, &p)?
@@ -494,13 +575,6 @@ mod tests {
         rendered(&db, 7, 42, &revised, true)?;
         assert!(run(&root, &db, &m, 42, "publish", Some(&p.version)).is_err());
         let version = get(&db, 7, 42)?.unwrap();
-        assert!(domain::transition(
-            version.stage()?,
-            Phase::Submitting,
-            false,
-            false,
-            false
-        ));
         assert_eq!(
             db.execute(
                 "UPDATE cut_progress SET phase='submitting' WHERE version=? AND phase='review'",
@@ -514,13 +588,6 @@ mod tests {
         assert!(run(&root, &db, &m, 42, "skip", Some(&version.version)).is_err());
         let bv = concat!("BV1", "abcdefghj");
         let submitting = get(&db, 7, 42)?.unwrap();
-        assert!(domain::transition(
-            submitting.stage()?,
-            Phase::Posted,
-            false,
-            false,
-            false
-        ));
         assert_eq!(db.execute("UPDATE cut_progress SET phase='posted',bvid=? WHERE version=? AND phase='submitting'",params![bv,submitting.version()])?,1);
         assert!(run(&root, &db, &m, 42, "verified", Some(bv)).is_err());
         db.execute(

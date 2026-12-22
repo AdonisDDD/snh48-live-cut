@@ -4,6 +4,28 @@ use biliup::uploader::VideoFile;
 use serde_json::json;
 
 #[test]
+fn block_titles_before_login_or_upload() {
+    for (title, extra) in [
+        ("像ＪＥＮＮＩＥ", r#"{"human_type2":1002}"#),
+        ("今天的妆", r#"{"human_type2":1002,"title":"张元英"}"#),
+    ] {
+        let check = std::process::Command::new(env!("CARGO_BIN_EXE_upload"))
+            .args([
+                "--tid=137",
+                "--title",
+                title,
+                "--extra-fields",
+                extra,
+                "preview.mp4",
+            ])
+            .output()
+            .unwrap();
+        assert!(!check.status.success());
+        assert!(String::from_utf8_lossy(&check.stderr).contains("K-pop"));
+    }
+}
+
+#[test]
 fn web_login_does_not_require_app_tokens_or_disclose_cookie_values() {
     let info = LoginInfo {
         cookie_info: json!({"cookies": [
@@ -17,21 +39,6 @@ fn web_login_does_not_require_app_tokens_or_disclose_cookie_values() {
 }
 
 #[test]
-fn incomplete_web_login_is_rejected_locally() {
-    for cookies in [
-        json!(null),
-        json!([{"name":"bili_jct","value":"example-csrf"}]),
-        json!([{"name":"SESSDATA","value":"example-session"}]),
-        json!([{"name":"SESSDATA","value":"example-session"},{"name":"bili_jct","value":" "}]),
-    ] {
-        let info = LoginInfo {
-            cookie_info: json!({"cookies": cookies}),
-        };
-        assert!(bilibili_from_info(info, None).is_err());
-    }
-}
-
-#[test]
 fn chunk_reader_retains_the_final_partial_chunk() {
     use std::io::Write;
     let path = std::env::temp_dir().join(format!("{}.mp4", rand::random::<u64>()));
@@ -42,6 +49,7 @@ fn chunk_reader_retains_the_final_partial_chunk() {
     let video = VideoFile::new(&path).unwrap();
     std::fs::remove_file(path).unwrap();
     assert_eq!(video.total_size, 9);
+    assert!(matches!(video.get_stream(0), Err(e) if e.kind()==std::io::ErrorKind::InvalidInput));
     let mut chunks = video.get_stream(4).unwrap();
     for expected in ["1234", "5678", "9"] {
         assert_eq!(

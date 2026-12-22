@@ -4,6 +4,9 @@
 
 ## 成员与点色
 
+- 重名时由 Codex 用 `./idolcut members find 姓名 --team 队伍 --generation 期数` 同时核对两项。只查本地，两个参数必须成对给出，不与更新来源混用。仅姓名查询会列出同名记录并返回歧义错误。不得选第一行、只看在团成员、忽略无 ID 行，或因只有一个 ID 就自动认定身份。
+- 名册使用 `team` 与可选文本 `generation`。两项取自同一行，按原文比对，不换算期数写法。查询参数去首尾空白。名册中缺项、空值、空白或首尾带空白的字段不能用来确认或排除。只有一行同时匹配两项、ID 为正，且其他同名行至少有一项已知不符，才采用其 ID。否则保留待核实状态。已有独立核实的 ID 可直接使用。
+- 旧快照可缺省期数。导入时仅在期数为文本时把它写入原有 profile 文档，缺省或 null 时省略，其他类型拒绝。只用已核实的资料，不从团体、在团状态、入库顺序或姓名推算。快照更新后以新记录为准。
 - `./idolcut members find 姓名` 核实身份和主色，重名先消歧。有效配色直接复用。用户明确给出主辅色时用 `./idolcut color 成员ID --name 主色名 辅色名 --json`，单色省略辅色。只接受内置 24 色的唯一精确名称或别名，按顺序整体保存，拒绝近似匹配、编号、色值、重复和歧义。核对返回的 palette.ordered。不得猜色、直接改库或切换主播。
 - 未指定时新增用 `./idolcut member 姓名或ID`，更改用 `./idolcut color 成员ID` 打开色卡。匹配失败或旧色无效时请用户明确色名或点选，取消保留旧值。切换用 `./idolcut use 成员ID`。
 - `./idolcut profile` 核对当前成员，`./idolcut design list` 查看其他构思。成员素材按 ID 隔离，只沿用适用的明确偏好。无配置时根据素材设计，按成员模式制作。
@@ -11,9 +14,11 @@
 
 ## 成员设置
 
+从 `profile.creatives.live.portrait_template` 读取竖屏模板。对接题图区时用 `settings 成员ID update` 合并 `live.chapter_templates`，传入支持按内容换图的创意名称数组，保留原有名称。单条题图只在本条方案里。按[固定模板和按内容配图](editing.md#固定模板和按内容配图)核对场景与指纹。制作阶段不得自行更换模板或改动题图区登记。
+
 - 用 `./idolcut settings 姓名或ID --json` 查看指定成员的 `profile`，无需切换成员。核对 `member_id`、`mode`、`account_uid`、`palette`、`preferences` 和 `creatives`。同名用 ID，直播和电台共用该成员的模式。
 - 明确要求改模式时执行 `./idolcut settings 成员ID serial` 或 `./idolcut settings 成员ID direct`。未配置默认串行。只改模式就到此结束，不处理队列。指定任务要先看样片或只剪不投时遵守本次范围，不改长期设置。
-- 模式和偏好保存在 `data/recordings.sqlite3` 的 `member_settings`。更新偏好用 `./idolcut settings 成员ID update --json`，由 Codex 从标准输入提供 JSON 合并补丁。仅填写有变更的 `live`、`radio`、`season` 字段，明确清除时才传 null。核对回读结果及未改动字段。封面记录资源路径，场景映射放在对应类型的 `scenes`。合集信息只作参考，实际投稿前按当前登录账号核实。
+- 模式和偏好保存在 `data/recordings.sqlite3` 的 `member_settings`。更新偏好用 `./idolcut settings 成员ID update --json`，由 Codex 从标准输入提供 JSON 合并补丁。仅填写有变更的 `live`、`radio`、`season` 字段，明确清除时才传 null。核对回读结果及未改动字段。封面记录资源路径，场景映射放在对应类型的 `scenes`。已绑定时更新合集会按该账号核实名称和编号，未绑定时在绑定时核实。确认记录保存在 `season_routes`，换绑前的记录不得用于新的投稿。见[合集规则](publishing.md#投稿前确认合集)。
 - 旧版 `Config/member.json` 仅供首次迁移。后续不重建或双写该文件。用户要求不留备份时，先逐成员逐字段核对迁移结果，确认没有遗漏或冲突再移除旧配置并重新回读。账号绑定、配色和创意继续走各自命令。凭据只在本机配置。
 
 ## 关注主题
@@ -86,7 +91,7 @@
 | 用户按第 4 节确认已加载，或主动选择本机缓存 | `.tools/bin/roster init --yaya-cache` |
 
 - 程序仅为项目创建 `data/members.sqlite3`，不会把原始响应写入技能。`init` 遇到已有非空库直接复用，不覆盖、不联网。主动更新用下方的 `refresh`。支持原始名册或带 `updatedAt` 和 `data` 的项目快照。原始名册以导入时间记录，不能据此声称上游的更新时间。
-- 检查记录总数和有 ID 的条数，用 `.tools/bin/roster find 姓名` 查目标成员。只保留 ID、姓名、团体、队伍与在团状态。若同名请用户消歧，缺稳定 ID 时不要猜测。颜色按[成员与点色](#成员与点色)维护，独立名册工具不写颜色。
+- 检查记录总数和有 ID 的条数，用 `.tools/bin/roster find 姓名` 查目标成员。名册保留 ID、姓名、团体、队伍、在团状态和来源提供的期数。同名时加 `--team 队伍 --generation 期数`，按[成员与点色](#成员与点色)核实。独立名册工具不写颜色。
 - 这是名册初始化和查询工具。仅要求初始化时到此结束。若用独立工具建库，完整项目就绪后再执行 `./idolcut db init` 补齐其余数据库。完整切片任务按[项目准备指南](project.md)使用随包工具。若需要清单和下载且项目缺少实现，由 Codex 按[接入指南](replay.md)直接查牙牙源码并补齐。
 
 ## 更新名册

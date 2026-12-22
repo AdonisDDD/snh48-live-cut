@@ -4,11 +4,80 @@
 use vstd::prelude::*;
 
 // Cargo tracks option_env! in every consumer, even for backdated ZIP entries.
-pub const VERSION: &str = "1.0.2";
+pub const VERSION: &str = "1.0.3";
 const _: Option<&str> = option_env!("IDOLCUT_SOURCES");
 
 mod policy;
 pub use policy::*;
+pub mod alignment;
+// The replace binary imports this exact module. Other Cargo workspaces
+// do not need the uploader's Clap or Serde derives.
+#[cfg(verus_keep_ghost)]
+#[path = "../uploader/amend.rs"]
+pub mod amend;
+pub mod audio;
+pub mod authorization;
+#[cfg(verus_keep_ghost)]
+pub mod availability;
+pub mod boundary;
+pub mod calendar;
+pub mod cast;
+#[cfg(verus_keep_ghost)]
+mod checks;
+pub mod chunks;
+pub mod clock;
+pub mod codec;
+pub mod cookies;
+pub mod cues;
+pub mod delivery;
+pub mod dialogue;
+pub mod directory;
+pub mod editing;
+pub mod edition;
+pub mod emphasis;
+pub mod fields;
+pub mod files;
+pub mod graph;
+pub mod headline;
+pub mod journal;
+pub mod json;
+pub mod listing;
+pub mod migration;
+pub mod mixing;
+pub mod motion;
+pub mod names;
+pub mod painting;
+pub mod pcm;
+pub mod playlist;
+pub mod probe;
+pub mod protocol;
+pub mod raw;
+#[cfg(verus_keep_ghost)]
+pub mod report;
+#[cfg(verus_keep_ghost)]
+pub mod rulebook;
+#[cfg(verus_keep_ghost)]
+pub mod ruleflow;
+#[cfg(verus_keep_ghost)]
+pub mod ruleoutput;
+#[cfg(verus_keep_ghost)]
+pub mod rulequery;
+#[cfg(verus_keep_ghost)]
+pub mod schema;
+pub mod season;
+pub mod session;
+#[cfg(verus_keep_ghost)]
+pub mod signals;
+pub mod signature;
+pub mod source;
+pub mod sql;
+pub mod story;
+pub mod topics;
+pub mod transaction;
+pub mod tree;
+pub mod vector;
+pub mod viewing;
+pub mod wire;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
     r <==> (ended && !pending && segments > 0)))]
@@ -142,6 +211,50 @@ pub fn checked(p: &Publication) -> bool {
     r == (discard || (p.posted && p.public && p.visible && p.zone && p.declaration && p.collection && !p.error))))]
 pub fn settled(discard: bool, p: Publication) -> bool {
     discard || p.public && p.visible && checked(&p)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub struct ReleaseInput {
+    pub discarded: bool,
+    pub has_post: bool,
+    pub rejected: bool,
+    pub decision: bool,
+    pub abandoned: bool,
+    pub replacement: bool,
+    pub current: bool,
+}
+
+// A blocked node must also have no outgoing edge. Otherwise release_chain
+// could follow that edge to a public successor and bypass an unresolved edit.
+#[cfg_attr(verus_keep_ghost,verus_spec(r => ensures
+    r.0 == (c.current && c.replacement && c.has_post && c.decision &&
+        c.rejected && !p.error && p.posted),
+    r.1 == (c.current && !c.replacement && (!c.decision || c.rejected) &&
+        ((!c.has_post && c.discarded && !c.decision)
+         || (c.has_post && p.posted && !p.error &&
+             ((c.rejected && c.decision && c.abandoned) ||
+              (!c.rejected && p.public && p.visible && p.zone && p.declaration && p.collection))))),
+    !c.current ==> !r.0 && !r.1,
+    !(r.0 && r.1)))]
+pub fn release_node(p: Publication, c: ReleaseInput) -> (bool, bool) {
+    if !c.current || (c.decision && (!c.rejected || !c.has_post)) || (c.has_post && !p.posted) {
+        return (false, false);
+    }
+    if c.replacement {
+        return (c.decision && !p.error, false);
+    }
+    let discard = disposable(
+        c.discarded,
+        c.has_post,
+        c.rejected,
+        c.decision && c.abandoned,
+        p.error,
+    );
+    if !c.has_post || c.rejected {
+        (false, discard)
+    } else {
+        (false, settled(false, p))
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -295,10 +408,18 @@ pub fn speaker_known(id: i64, host: i64, declared: bool) -> bool {
     id > 0 && (id == host || declared)
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub struct DirectMatch {
+    pub owner: bool,
+    pub config: bool,
+    pub output: bool,
+}
+
 // A direct run is confined to one explicit request and fresh renders.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
     r == (direct && requested && phase == Phase::Review && fresh && !repair &&
-        same_owner && same_config && same_output),
+        same.owner && same.config && same.output),
+    (!same.owner || !same.config || !same.output) ==> !r,
     (!direct || !requested || repair || !fresh) ==> !r))]
 pub fn direct_allowed(
     direct: bool,
@@ -306,18 +427,16 @@ pub fn direct_allowed(
     phase: Phase,
     fresh: bool,
     repair: bool,
-    same_owner: bool,
-    same_config: bool,
-    same_output: bool,
+    same: DirectMatch,
 ) -> bool {
     direct
         && requested
         && matches!(phase, Phase::Review)
         && fresh
         && !repair
-        && same_owner
-        && same_config
-        && same_output
+        && same.owner
+        && same.config
+        && same.output
 }
 
 // The next render must be the immediate successor of a recorded outcome.
@@ -326,8 +445,9 @@ pub fn direct_allowed(
     r == (0 < current <= total &&
        ((current == total && next.is_none()) ||
         (current < total && next == Some((current+1) as usize) && ready)) &&
-       ((skipped && !receipt && !verified && !rejected) ||
-        (!skipped && receipt && verified != rejected))),
+       ((result.skipped && !result.receipt && !result.verified && !result.rejected) ||
+        (!result.skipped && result.receipt && result.verified != result.rejected))),
+    r && result.rejected ==> result.receipt && !result.verified && !result.skipped,
     r && next.is_some() ==> current < next.unwrap() <= total,
     r && next.is_none() ==> current == total))]
 pub fn continue_run(
@@ -335,19 +455,14 @@ pub fn continue_run(
     total: usize,
     next: Option<usize>,
     ready: bool,
-    skipped: bool,
-    receipt: bool,
-    verified: bool,
-    rejected: bool,
+    result: ClipOutcome,
 ) -> bool {
-    let phase = if skipped {
+    let phase = if result.skipped {
         Phase::Review
     } else {
         Phase::Posted
     };
-    let Some((expected, _)) = outcome(
-        phase, current, total, false, skipped, receipt, verified, rejected,
-    ) else {
+    let Some((expected, _)) = outcome(phase, current, total, false, result) else {
         return false;
     };
     match next {
@@ -868,7 +983,7 @@ pub fn current_version(phase: Phase) -> bool {
 }
 
 // Positional base-10 interpretation with an absorbing invalid/overflow state.
-// JSON lexical analysis and scale normalization remain at the adapter boundary.
+// JSON tokenization remains at the adapter boundary. nanoseconds handles the scale.
 #[cfg(verus_keep_ghost)]
 verus! {
     pub open spec fn decimal_value(digits:Seq<u8>,n:nat)->int
@@ -909,6 +1024,16 @@ pub fn decimal(digits: &[u8]) -> Option<i64> {
         i += 1;
     }
     if value < 0 { None } else { Some(value) }
+}
+
+// U53. Plan member IDs are canonical positive i64 strings, unlike platform UIDs.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r <==> (member > 0 && 0 < digits.len() <= 20 && digits[0] != 48 &&
+        (forall |i:int| 0 <= i < digits.len() ==> 48 <= (#[trigger] digits[i]) <= 57) &&
+        decimal_value(digits@, digits.len() as nat) == member as int),
+    decimal_value(digits@, digits.len() as nat) < 0 ==> !r))]
+pub fn plan_member(digits: &[u8], member: i64) -> bool {
+    member > 0 && identifier(digits) && decimal(digits) == Some(member)
 }
 
 // A splice may round to one frame. Clamp its sample to the half-open part.
@@ -988,6 +1113,31 @@ pub fn earliest_minimum(scores: &[u64]) -> Option<usize> {
     Some(best)
 }
 
+// The full 18 s buffer contains 160 energy blocks after the 10 s prefix.
+// Ten-block sliding windows yield exactly 151 possible cuts.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r.is_some() == ((samples < 288000 && scores.len() == 0) ||
+        (samples == 288000 && scores.len() == 151)),
+    r.is_some() ==> r.unwrap() <= samples,
+    r.is_some() && samples < 288000 ==> r.unwrap() == samples,
+    r.is_some() && samples == 288000 ==> ({
+        let k = r.unwrap() / 800 - 205;
+        &&& 0 <= k < 151
+        &&& r.unwrap() == (k + 205) * 800
+        &&& forall |i:int| 0 <= i < 151 ==> scores[k] <= #[trigger] scores[i]
+        &&& forall |i:int| 0 <= i < k ==> scores[k] < #[trigger] scores[i]
+    })))]
+pub fn speech_cut(samples: usize, scores: &[u64]) -> Option<usize> {
+    if samples < 288000 && scores.is_empty() {
+        return Some(samples);
+    }
+    if samples != 288000 || scores.len() != 151 {
+        return None;
+    }
+    let best = earliest_minimum(scores).unwrap();
+    Some(split(best))
+}
+
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
     r.is_some()==(used<=576000 && used%2==0 && len>0 && len*2<=used && start+len<=u64::MAX),
     r.is_some()==>r.unwrap().0==start+len && r.unwrap().1+len*2==used && r.unwrap().1<used
@@ -1007,24 +1157,5 @@ pub fn preview_matches(supplied: Option<&[u8]>, expected: &[u8]) -> bool {
     let Some(key) = supplied else {
         return false;
     };
-    if key.len() != 64 || expected.len() != 64 {
-        return false;
-    }
-    let mut i = 0usize;
-    #[cfg_attr(verus_keep_ghost,verus_spec(
-        invariant supplied==Some(key),i<=64,key.len()==64,expected.len()==64,
-        forall |j:int| 0<=j<i ==> key[j]==expected[j],
-        decreases 64-i
-    ))]
-    while i < 64 {
-        if key[i] != expected[i] {
-            #[cfg(verus_keep_ghost)]
-            proof! {assert(key@[i as int]!=expected@[i as int]); assert(key@!=expected@);}
-            return false;
-        }
-        i += 1;
-    }
-    #[cfg(verus_keep_ghost)]
-    proof! {assert(key@=~=expected@);}
-    true
+    expected.len() == 64 && editing::same_bytes(key, expected)
 }

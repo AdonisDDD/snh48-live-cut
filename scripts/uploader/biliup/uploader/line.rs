@@ -56,6 +56,11 @@ pub struct Parcel {
 }
 
 impl Parcel {
+    pub fn upload_cid(&self) -> u64 {
+        let Bucket::Upos(bucket) = &self.line;
+        bucket.biz_id as u64
+    }
+
     pub async fn upload<F, S, B>(
         self,
         client: StatelessClient,
@@ -417,7 +422,7 @@ impl Line {
         let response = retry_with_config(
             || {
                 send_preupload_request(
-                    bili.client
+                    bili.client()
                         .get(format!(
                             "https://member.bilibili.com/preupload?{}",
                             self.query

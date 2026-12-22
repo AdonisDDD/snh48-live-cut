@@ -2,6 +2,78 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+verus! {
+    pub open spec fn point(d: Seq<u8>, frac: int, exp: int) -> int {
+        d.len() - frac + exp + 9
+    }
+    pub open spec fn scaled(d: Seq<u8>, n: int) -> Seq<u8> {
+        Seq::new(if n <= 0 { 1nat } else { n as nat },
+            |i:int| if i < d.len() { d[i] } else { 48u8 })
+    }
+    pub open spec fn exact(d: Seq<u8>, frac: int, exp: int) -> bool {
+        &&& 0 <= frac < d.len() <= 128
+        &&& -128 <= exp <= 128
+        &&& forall |i:int| 0 <= i < d.len() && i >= point(d, frac, exp) ==> d[i] == 48
+    }
+}
+
+// Input is the concatenation of integer and fractional digits. If the
+// decimal point moves past the first digit, only all-zero inputs are exact.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r.is_some() <==> exact(d@, frac as int, exp as int),
+    r.is_some() ==> r.unwrap()@ == scaled(d@, point(d@, frac as int, exp as int)),
+    r.is_some() ==> 1 <= r.unwrap()@.len() <= 265))]
+fn normalize_ns(d: &[u8], frac: usize, exp: i32) -> Option<Vec<u8>> {
+    if d.len() > 128 || frac >= d.len() || !(-128..=128).contains(&exp) {
+        return None;
+    }
+    let point_ns = (d.len() - frac) as i32 + exp + 9;
+    let keep = if point_ns > 0 { point_ns as usize } else { 0 };
+    let mut i = keep;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant keep <= i, point(d@, frac as int, exp as int) <= keep,
+            forall |j:int| keep <= j < i ==> d[j] == 48,
+        decreases d.len() - i))]
+    while i < d.len() {
+        if d[i] != b'0' {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(d@[i as int] != 48);
+                assert(!exact(d@, frac as int, exp as int));
+            }
+            return None;
+        }
+        i += 1;
+    }
+    let size = if keep == 0 { 1 } else { keep };
+    let mut digits = Vec::with_capacity(size);
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant digits.len() <= size,
+            forall |j:int| 0 <= j < digits.len() ==> #[trigger] digits@[j] == (if j < d.len() { d[j] } else { 48u8 }),
+        decreases size - digits.len()))]
+    while digits.len() < size {
+        let pos = digits.len();
+        digits.push(if pos < d.len() { d[pos] } else { b'0' });
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(digits@ =~= scaled(d@, point_ns as int)); }
+    Some(digits)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures ({
+    let n = scaled(d@, point(d@, frac as int, exp as int));
+    let value = super::decimal_value(n, n.len());
+    &&& r.is_some() == (exact(d@, frac as int, exp as int) && value >= 0)
+    &&& r.is_some() ==> r.unwrap() == value
+})))]
+pub fn nanoseconds(d: &[u8], frac: usize, exp: i32) -> Option<i64> {
+    match normalize_ns(d, frac, exp) {
+        Some(digits) => super::decimal(&digits),
+        None => None,
+    }
+}
+
 // The source interval and the output clock are independent. FFmpeg is passed
 // only complete microseconds inside [a,b), even at fractional frame rates.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
@@ -40,6 +112,106 @@ pub fn round_frames(q: usize, rem: u64, den: u64) -> Option<usize> {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r == (d > 0 && 0 < n <= 240 * d)))]
+pub fn valid_rate(n: u32, d: u32) -> bool {
+    d != 0 && n != 0 && n as u64 <= 240 * d as u64
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r.is_some() == (ns >= 0 && n > 0 && d > 0),
+    r.is_some() ==> ({
+        let den = d * 1000000000;
+        &&& r.unwrap().0 == ns * n / den
+        &&& r.unwrap().1 == ns * n % den
+        &&& r.unwrap().2 == den
+        &&& r.unwrap().1 < den
+    })))]
+fn frame_ratio(ns: i64, n: u32, d: u32) -> Option<(u128, u64, u64)> {
+    if ns < 0 || n == 0 || d == 0 {
+        return None;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(0 <= ns*n <= 340282366920938463463374607431768211455) by(nonlinear_arith)
+            requires 0 <= ns <= 9223372036854775807, n <= 4294967295;
+    }
+    let num = ns as u128 * n as u128;
+    let den = d as u128 * 1_000_000_000;
+    Some((num / den, (num % den) as u64, den as u64))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rate(pub u32, pub u32);
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    pub open spec fn frame_total(ns:int, n:int, d:int) -> Option<usize> {
+        if ns < 0 || n <= 0 || d <= 0 { None } else {
+            let den = d * 1000000000;
+            let q = ns * n / den;
+            let rem = ns * n % den;
+            let up = 2 * rem > den || (2 * rem == den && q % 2 == 1);
+            let count = if q == 0 { 1int } else if up { q + 1 } else { q };
+            if count <= usize::MAX { Some(count as usize) } else { None }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r == frame_total(ns as int, rate.0 as int, rate.1 as int),
+    r.is_some() ==> r.unwrap() >= 1))]
+pub fn frame_count(ns: i64, rate: Rate) -> Option<usize> {
+    match frame_ratio(ns, rate.0, rate.1) {
+        Some((q, rem, den)) if q <= usize::MAX as u128 => round_frames(q as usize, rem, den),
+        _ => None,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r.is_some() == (ns >= 0 && n > 0 && d > 0 && count > 0 &&
+        ns * n / (d * 1000000000) <= usize::MAX),
+    r.is_some() ==> ({
+        let q = ns * n / (d * 1000000000);
+        &&& r.unwrap() < count
+        &&& r.unwrap() == (if q < count { q } else { count - 1 })
+    })))]
+pub fn preview_index(ns: i64, n: u32, d: u32, count: usize) -> Option<usize> {
+    match frame_ratio(ns, n, d) {
+        Some((q, _, _)) if count > 0 && q <= usize::MAX as u128 => Some(if q < count as u128 {
+            q as usize
+        } else {
+            count - 1
+        }),
+        _ => None,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures ({
+    let mid = (local * 2 + 1) * 500000000 * d / (n as int);
+    &&& r.is_some() == (n > 0 && d > 0 && 0 <= mid <= i64::MAX &&
+        0 <= start < end && local < count)
+    &&& r.is_some() ==> start <= r.unwrap() < end &&
+        r.unwrap() == (if start + mid < end { start + mid } else { end - 1 })
+})))]
+pub fn frame_time(start: i64, end: i64, local: usize, count: usize, n: u32, d: u32) -> Option<i64> {
+    if n == 0 || d == 0 {
+        return None;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert((local*2+1)*500000000*d <= 340282366920938463463374607431768211455) by(nonlinear_arith)
+            requires local <= 18446744073709551615, d <= 4294967295;
+    }
+    let mid = (local as u128 * 2 + 1) * 500_000_000 * d as u128 / n as u128;
+    if mid > i64::MAX as u128 {
+        None
+    } else {
+        super::source_time(start, end, mid as i64, local, count)
+    }
+}
+
 #[cfg_attr(verus_keep_ghost,verus_spec(r => ensures
     r.is_some() <==> (ordinal>0 && ordinal<=count+1),
     r.is_some() ==> r.unwrap()+1==ordinal && r.unwrap()<=count))]
@@ -49,6 +221,66 @@ pub fn completed_prefix(ordinal: usize, count: usize) -> Option<usize> {
     } else {
         None
     }
+}
+
+// A repair may only change one slot. A normal amendment may drop the whole tail.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r.is_some() <==> (ordinal > 0 && ordinal <= count + 1 && (!repair || ordinal <= count)),
+    r.is_some() ==> ({
+        let (lo,hi) = r.unwrap();
+        &&& lo + 1 == ordinal
+        &&& lo <= hi <= count
+        &&& hi == (if repair { ordinal } else { count })
+    })))]
+pub fn work_bounds(ordinal: usize, count: usize, repair: bool) -> Option<(usize, usize)> {
+    match completed_prefix(ordinal, count) {
+        Some(lo) if !repair => Some((lo, count)),
+        Some(lo) if lo < count => Some((lo, ordinal)),
+        _ => None,
+    }
+}
+
+// Missing and non-string JSON fields both arrive as None. The adapter
+// supplies observations, not a claim that either identifier matches.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy)]
+pub struct PlanKeys<'a> {
+    pub member: Option<&'a [u8]>,
+    pub live: Option<&'a [u8]>,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    pub open spec fn plan_identity(keys:PlanKeys, member:i64, live:Seq<u8>) -> bool {
+        let d = keys.member.unwrap()@;
+        &&& keys.member.is_some() && keys.live.is_some()
+        &&& super::codec::canonical(live) && keys.live.unwrap()@ == live
+        &&& member > 0 && 0 < d.len() <= 20 && d[0] != 48
+        &&& forall |i:int| 0 <= i < d.len() ==> 48 <= (#[trigger] d[i]) <= 57
+        &&& super::decimal_value(d,d.len()) == member as int
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r => ensures r == plan_identity(keys,member,live@)))]
+pub fn plan_scope(keys: PlanKeys<'_>, member: i64, live: &[u8]) -> bool {
+    let (Some(owner), Some(source)) = (keys.member, keys.live) else {
+        return false;
+    };
+    super::codec::positive(live).is_some()
+        && super::plan_member(owner, member)
+        && super::editing::same_bytes(source, live)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r => ensures
+    r == (plan_identity(keys,member,live@) && expected >= 0 && revision == Some(expected))))]
+pub fn saved_plan(
+    keys: PlanKeys<'_>,
+    member: i64,
+    live: &[u8],
+    revision: Option<i64>,
+    expected: i64,
+) -> bool {
+    plan_scope(keys, member, live) && expected >= 0 && revision == Some(expected)
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(r => ensures
@@ -89,27 +321,19 @@ pub fn dark(red: u8, green: u8, blue: u8) -> bool {
     299 * red as u32 + 587 * green as u32 + 114 * (blue as u32) < 150000
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
-    r <==> (declared && host > 0 && (forall |i:int| 0<=i<guests.len() ==>
-        (#[trigger] guests[i])>0 && guests[i]!=host) &&
-        (forall |i:int,j:int| 0<=i && j==i+1 && j<guests.len() ==> guests[i]<guests[j]))))]
-pub fn declared_cast(host: i64, declared: bool, guests: &[i64]) -> bool {
-    if !declared || host <= 0 {
-        return false;
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    299*r.0+587*r.1+114*r.2>=150000,
+    299*red+587*green+114*blue>=150000 ==> r==(red,green,blue),
+    299*red+587*green+114*blue<150000 ==> r.0==153+red*2/5 && r.1==153+green*2/5 && r.2==153+blue*2/5))]
+pub fn foreground(red: u8, green: u8, blue: u8) -> (u8, u8, u8) {
+    if !dark(red, green, blue) {
+        return (red, green, blue);
     }
-    let mut i = 0usize;
-    #[cfg_attr(verus_keep_ghost,verus_spec(
-        invariant i<=guests.len(), forall |j:int| 0<=j<i ==>
-            (#[trigger] guests[j])>0 && guests[j]!=host,
-            forall |j:int,k:int| 0<=j && k==j+1 && k<i ==> guests[j]<guests[k],
-        decreases guests.len()-i))]
-    while i < guests.len() {
-        if guests[i] <= 0 || guests[i] == host || (i > 0 && guests[i - 1] >= guests[i]) {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    (
+        super::tint(red, 255, 60) as u8,
+        super::tint(green, 255, 60) as u8,
+        super::tint(blue, 255, 60) as u8,
+    )
 }
 
 // Both lists are produced in member-ID order, with the host included.
@@ -312,22 +536,26 @@ pub fn default_design(
     member > 0 && member == actual && same_kind && defaults == 1 && selected
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub struct ScopeMatch {
+    pub owner: bool,
+    pub epoch: bool,
+    pub config: bool,
+    pub target: bool,
+    pub plan: bool,
+    pub inputs: bool,
+}
+
 #[cfg_attr(verus_keep_ghost,verus_spec(r => ensures
     r == (requested && (!previous || renewed ||
-        (owner && epoch && config && target && plan && inputs))),
-    previous && !renewed && r ==> owner && epoch && config && target && plan && inputs))]
-pub fn resume_scope(
-    requested: bool,
-    previous: bool,
-    renewed: bool,
-    owner: bool,
-    epoch: bool,
-    config: bool,
-    target: bool,
-    plan: bool,
-    inputs: bool,
-) -> bool {
-    requested && (!previous || renewed || (owner && epoch && config && target && plan && inputs))
+        (same.owner && same.epoch && same.config && same.target && same.plan && same.inputs))),
+    previous && !renewed && r ==> same.owner && same.epoch && same.config &&
+        same.target && same.plan && same.inputs))]
+pub fn resume_scope(requested: bool, previous: bool, renewed: bool, same: ScopeMatch) -> bool {
+    requested
+        && (!previous
+            || renewed
+            || (same.owner && same.epoch && same.config && same.target && same.plan && same.inputs))
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(r => ensures
@@ -405,34 +633,220 @@ pub fn dependency(closed: bool, done: bool, reviewed: bool) -> bool {
 }
 
 use super::Phase;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy)]
+pub struct ClipOutcome {
+    pub skipped: bool,
+    pub receipt: bool,
+    pub verified: bool,
+    pub rejected: bool,
+}
+
 // A rejected post is terminal for this pass, but never contributes a success.
 #[cfg_attr(verus_keep_ghost,verus_spec(r => ensures
     r.is_some() <==> (0<pos<=total && (
-       (phase==Phase::Review && skipped && !receipt && !verified && !rejected)
-       || (phase==Phase::Posted && !skipped && receipt && verified!=rejected))),
-    r.is_some() ==> (r.unwrap().1==verified &&
+       (phase==Phase::Review && result.skipped && !result.receipt && !result.verified && !result.rejected)
+       || (phase==Phase::Posted && !result.skipped && result.receipt && result.verified!=result.rejected))),
+    r.is_some() ==> (r.unwrap().1==result.verified &&
         (r.unwrap().0==0 <==> (repair || pos==total)) &&
         (r.unwrap().0>0 ==> r.unwrap().0==pos+1 && r.unwrap().0<=total)),
-    rejected && r.is_some() ==> !r.unwrap().1))]
+    result.rejected && r.is_some() ==> !r.unwrap().1,
+    r.is_some() && r.unwrap().1 ==> phase == Phase::Posted && result.receipt && !result.rejected))]
 pub fn outcome(
     phase: Phase,
     pos: usize,
     total: usize,
     repair: bool,
-    skipped: bool,
-    receipt: bool,
-    verified: bool,
-    rejected: bool,
+    result: ClipOutcome,
 ) -> Option<(usize, bool)> {
     if pos == 0 || pos > total {
         return None;
     }
-    match phase {
-        Phase::Review if skipped && !receipt && !verified && !rejected => (),
-        Phase::Posted if !skipped && receipt && verified != rejected => (),
-        _ => return None,
+    let terminal = match phase {
+        Phase::Review => result.skipped && !result.receipt && !result.verified && !result.rejected,
+        Phase::Posted => !result.skipped && result.receipt && result.verified != result.rejected,
+        _ => false,
+    };
+    if !terminal {
+        return None;
     }
-    Some((super::advance(pos, total, repair), verified))
+    Some((super::advance(pos, total, repair), result.verified))
+}
+
+// Replacement reviews can resume at an earlier ordinal. Their count includes
+// other completed positions, so bound it by the batch size, not the cursor.
+#[cfg_attr(verus_keep_ghost,verus_spec(r => ensures
+    r.is_some() <==> (0 < pos <= total && prior.published < total && (
+        (phase == Phase::Review && !receipt && !verified && !prior.rejected) ||
+        (phase == Phase::Posted && receipt && verified != prior.rejected))),
+    r.is_some() ==> (
+        r.unwrap().1 == prior.published + (if verified { 1int } else { 0int }) &&
+        r.unwrap().1 <= total &&
+        r.unwrap().0 == (if repair || pos == total { 0int } else { pos + 1 }) &&
+        r.unwrap().0 <= total),
+    r.is_some() && prior.rejected ==> r.unwrap().1 == prior.published))]
+pub fn finish_step(
+    phase: Phase,
+    pos: usize,
+    total: usize,
+    repair: bool,
+    receipt: bool,
+    verified: bool,
+    prior: PriorPosts,
+) -> Option<(usize, usize)> {
+    let published = prior.published;
+    let rejected = prior.rejected;
+    if published >= total {
+        return None;
+    }
+    let result = ClipOutcome {
+        skipped: matches!(phase, Phase::Review),
+        receipt,
+        verified,
+        rejected,
+    };
+    match outcome(phase, pos, total, repair, result) {
+        Some((next, true)) => Some((next, published + 1)),
+        Some((next, false)) => Some((next, published)),
+        None => None,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub struct PriorPosts {
+    pub published: usize,
+    pub rejected: bool,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub struct DirectScope {
+    pub member: i64,
+    pub live: i64,
+    pub first: usize,
+    pub inputs: usize,
+    pub topics: usize,
+}
+
+// Convert a one-based cursor only after checking both parallel collections
+// and the start of the authorized suffix. A resumed prefix is never usable.
+#[cfg_attr(verus_keep_ghost,verus_spec(r => ensures
+    r.is_some() <==> (member > 0 && member == scope.member && live > 0 && live == scope.live &&
+        0 < scope.first <= pos <= total && scope.inputs == total && scope.topics == total),
+    r.is_some() ==> r.unwrap() + 1 == pos && r.unwrap() < scope.inputs && r.unwrap() < scope.topics))]
+pub fn direct_index(
+    scope: DirectScope,
+    member: i64,
+    live: i64,
+    pos: usize,
+    total: usize,
+) -> Option<usize> {
+    if member > 0
+        && member == scope.member
+        && live > 0
+        && live == scope.live
+        && scope.first > 0
+        && scope.first <= pos
+        && pos <= total
+        && scope.inputs == total
+        && scope.topics == total
+    {
+        Some(pos - 1)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub struct Submission {
+    pub phase: Phase,
+    pub member: i64,
+    pub active: i64,
+    pub version: bool,
+    pub snapshot: bool,
+    pub account: bool,
+    pub sealed: bool,
+    pub epoch: i64,
+    pub approved: i64,
+    pub consumed: bool,
+    pub receipt: bool,
+    pub direct: bool,
+    pub repair: bool,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub struct DirectEvidence {
+    pub enabled: bool,
+    pub requested: bool,
+    pub epoch: i64,
+    pub owner: bool,
+    pub config: bool,
+    pub target: bool,
+    pub persisted: bool,
+    pub files: bool,
+    pub inputs: bool,
+    pub topics: bool,
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r => ensures
+    r == (s.phase == Phase::Review && s.member > 0 && s.active == s.member && s.version &&
+        s.snapshot && s.account && s.sealed && 0 <= s.epoch && s.epoch == s.approved &&
+        !s.consumed && !s.receipt && s.direct == run.is_some() &&
+        (run.is_some() ==> !s.repair && run.unwrap().enabled && run.unwrap().requested &&
+            run.unwrap().owner && run.unwrap().epoch == s.epoch && run.unwrap().config &&
+            run.unwrap().target && run.unwrap().persisted && run.unwrap().files &&
+            run.unwrap().inputs && run.unwrap().topics)),
+    s.consumed || s.receipt || s.active != s.member || s.direct != run.is_some() ==> !r))]
+pub fn can_submit(s: Submission, run: Option<DirectEvidence>) -> bool {
+    if !super::authorize(
+        super::transition(s.phase, Phase::Submitting, false, false, false),
+        s.member > 0 && s.active == s.member,
+        s.version,
+        s.snapshot,
+        s.account,
+        s.sealed,
+    ) || s.epoch < 0
+        || !super::authorize_attempt(s.sealed, s.epoch, s.approved, s.consumed, s.receipt)
+    {
+        return false;
+    }
+    match run {
+        None => !s.direct,
+        Some(d) => super::direct_allowed(
+            d.enabled,
+            d.requested,
+            s.phase,
+            s.direct && s.version,
+            s.repair,
+            super::DirectMatch {
+                owner: d.owner && d.epoch == s.epoch,
+                config: d.config && d.target && d.persisted,
+                output: d.files && d.inputs && d.topics,
+            },
+        ),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub struct ReceiptEvidence {
+    pub member: i64,
+    pub sealed_member: i64,
+    pub live: bool,
+    pub clip: bool,
+    pub sealed_version: bool,
+    pub current_version: bool,
+    pub duplicate: bool,
+    pub pending: bool,
+    pub owner: bool,
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r => ensures
+    r == (phase == Phase::Submitting && e.member > 0 && e.member == e.sealed_member &&
+        e.live && e.clip && e.sealed_version && e.current_version &&
+        !e.duplicate && e.pending && e.owner)))]
+pub fn can_record(phase: Phase, e: ReceiptEvidence) -> bool {
+    super::identity(e.sealed_member, e.member, e.live, e.clip, e.sealed_version)
+        && record_receipt(phase, e.duplicate, e.pending, e.owner, e.current_version)
+        && super::transition(phase, Phase::Posted, false, false, false)
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(r => ensures
@@ -664,32 +1078,36 @@ pub fn local_next(closed: bool, pending: usize) -> Next {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub struct SetupChecks {
+    pub roster: bool,
+    pub current: bool,
+    pub adapter: bool,
+    pub token: bool,
+    pub media: bool,
+    pub palette: bool,
+    pub font: bool,
+    pub speech: bool,
+    pub binding: bool,
+    pub uploader: bool,
+    pub config: bool,
+    pub season: bool,
+}
+
 #[cfg_attr(verus_keep_ghost,verus_spec(r => ensures
-    r.0 == (roster && adapter && token),
-    r.1 == (roster && current && media && palette && font),
-    r.2 == (roster && current && media && speech),
-    r.3 == (roster && current && binding && uploader && config),
-    r.4 == (roster && current && binding && season)))]
-pub fn readiness(
-    roster: bool,
-    current: bool,
-    adapter: bool,
-    token: bool,
-    media: bool,
-    palette: bool,
-    font: bool,
-    speech: bool,
-    binding: bool,
-    uploader: bool,
-    config: bool,
-    season: bool,
-) -> (bool, bool, bool, bool, bool) {
-    let member = roster && current;
+    r.0 == (c.roster && c.adapter && c.token),
+    r.1 == (c.roster && c.current && c.media && c.palette && c.font),
+    r.2 == (c.roster && c.current && c.media && c.speech),
+    r.3 == (c.roster && c.current && c.binding && c.uploader && c.config),
+    r.4 == (c.roster && c.current && c.binding && c.season),
+    !c.binding ==> !r.3 && !r.4))]
+pub fn readiness(c: SetupChecks) -> (bool, bool, bool, bool, bool) {
+    let member = c.roster && c.current;
     (
-        roster && adapter && token,
-        member && media && palette && font,
-        member && media && speech,
-        member && binding && uploader && config,
-        member && binding && season,
+        c.roster && c.adapter && c.token,
+        member && c.media && c.palette && c.font,
+        member && c.media && c.speech,
+        member && c.binding && c.uploader && c.config,
+        member && c.binding && c.season,
     )
 }

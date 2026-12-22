@@ -6,6 +6,7 @@ pub(crate) mod snapshot;
 pub(crate) const PALETTE: &str = include_str!("../../../references/palette.csv");
 const _: Option<&str> = option_env!("IDOLCUT_SOURCES");
 use anyhow::{Context, Result, bail, ensure};
+use domain::directory::{self, LIMIT, Offline};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -16,7 +17,6 @@ use std::{
     process::Command,
 };
 
-const LIMIT: usize = 16 * 1024 * 1024;
 const DIRECTORY: &str = "https://data.gnz.hk/members.json";
 const MANIFEST: &str = "https://data.gnz.hk/data-version.json";
 
@@ -136,7 +136,7 @@ fn online(refreshing: bool) -> Result<Vec<u8>> {
 }
 
 fn decode(bytes: &[u8]) -> Result<Value> {
-    ensure!(!bytes.is_empty() && bytes.len() <= LIMIT, "名册为空或过大");
+    ensure!(directory::within_limit(bytes.len()), "名册为空或过大");
     serde_json::from_slice(bytes).context("未收到有效 JSON，请检查是否为站点拦截页面")
 }
 
@@ -159,7 +159,7 @@ fn import(
     bundled: Option<&[u8]>,
     removed: &[i64],
 ) -> Result<()> {
-    let path = root.join("data/members.sqlite3");
+    let path = root.join(domain::boundary::MEMBERS);
     let path = path.as_path();
     ensure!(
         !path.is_symlink() && !path.parent().context("数据库目录无效")?.is_symlink(),
@@ -180,11 +180,13 @@ fn import(
         domain::RosterAction::Reject => bail!("尚未建库，请先执行 members init"),
     };
     let input = match source {
-        [] if let Some(bytes) = bundled => decode(bytes)?,
-        [] => decode(
-            &fs::read(root.join("live/resources/members.json"))
-                .context("缺少项目快照，请选择 init --online 或 init --from 完整名册.json")?,
-        )?,
+        [] => match directory::offline(bundled) {
+            Offline::Embedded(bytes) => decode(bytes)?,
+            Offline::Project(file) => decode(
+                &fs::read(root.join(file))
+                    .context("缺少项目快照，请选择 init --online 或 init --from 完整名册.json")?,
+            )?,
+        },
         [flag] if flag == "--online" => decode(&online(refresh)?)?,
         [flag] if flag == "--yaya-cache" => yaya_directory()?,
         [flag, file] if flag == "--from" => decode(&fs::read(file).context("无法读取指定名册")?)?,
@@ -226,41 +228,62 @@ fn color_description(id: Option<i64>) -> Result<String> {
         Err(notice) => notice.into(),
     })
 }
-fn find(path: &Path, name: &str, require_unique: bool) -> Result<bool> {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let mut query = db.prepare("SELECT owner_name,group_name,team,id,is_in_group FROM members WHERE owner_name=? ORDER BY is_in_group DESC,source_row")?;
-    let mut rows = query.query([name.trim()])?;
-    let mut found = vec![];
-    while let Some(row) = rows.next()? {
-        let id = row.get::<_, Option<i64>>(3)?;
-        let team = row
-            .get::<_, Option<String>>(2)?
-            .unwrap_or_else(|| "队伍未知".into());
-        let status = if row.get::<_, bool>(4)? {
-            "在团"
-        } else {
-            "非在团"
+
+fn namesakes(db: &Connection, name: &str) -> Result<Vec<(directory::Candidate, String, bool)>> {
+    let mut query = db.prepare(
+        "SELECT id,team,CASE WHEN json_type(profile,'$.generation')='text'
+         THEN json_extract(profile,'$.generation') END,group_name,is_in_group
+         FROM members WHERE owner_name=? ORDER BY is_in_group DESC,source_row",
+    )?;
+    let rows = query.query_map([name], |row| {
+        let candidate = directory::Candidate {
+            id: row.get(0)?,
+            team: row.get(1)?,
+            generation: row.get(2)?,
         };
-        println!(
-            "{} {} {} {} ID {}  {}",
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            team,
-            status,
-            id.map(|v| v.to_string()).unwrap_or_else(|| "未提供".into()),
-            color_description(id)?
-        );
-        found.push(id);
-    }
+        Ok((candidate, row.get(3)?, row.get(4)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn find(
+    path: &Path,
+    name: &str,
+    require_unique: bool,
+    qualifiers: Option<(&str, &str)>,
+) -> Result<bool> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let found = namesakes(&db, name)?;
     if found.is_empty() {
         return Ok(false);
     }
-    if !require_unique {
-        println!("共 {} 条记录", found.len());
+    if let Some((team, generation)) = qualifiers {
+        let candidates: Vec<_> = found.into_iter().map(|(row, _, _)| row).collect();
+        let (_, id) = directory::qualify(&candidates, team, generation)
+            .context("姓名、队伍和期数未能唯一确认有效 ID，请核实名册资料")?;
+        println!(
+            "{name} {team} 期数 {generation} ID {id}  {}",
+            color_description(Some(id))?
+        );
         return Ok(true);
     }
-    ensure!(found.len() == 1, "存在同名成员，需按团体或队伍消歧");
-    ensure!(found[0].is_some_and(|v| v > 0), "成员缺少稳定 ID，无法绑定");
+    for (row, group, active) in &found {
+        let team = row.team.as_deref().unwrap_or("队伍未知");
+        let generation = row.generation.as_deref().unwrap_or("未知");
+        let status = if *active { "在团" } else { "非在团" };
+        println!(
+            "{name} {group} {team} 期数 {generation} {status} ID {}  {}",
+            row.id
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "未提供".into()),
+            color_description(row.id)?
+        );
+    }
+    if require_unique || found.len() > 1 {
+        directory::unique_id(found[0].0.id, found.len() > 1).map_err(anyhow::Error::msg)?;
+    } else {
+        println!("共 {} 条记录", found.len());
+    }
     Ok(true)
 }
 
@@ -270,7 +293,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
 }
 
 pub fn run_with(root: &Path, args: &[String], bundled: Option<&[u8]>) -> Result<()> {
-    let path = root.join("data/members.sqlite3");
+    let path = root.join(domain::boundary::MEMBERS);
     match args {
         [action, rest @ ..] if action == "init" => import(root, rest, Some(false), bundled, &[]),
         [action, rest @ ..] if action == "refresh" => import(root, rest, Some(true), bundled, &[]),
@@ -303,20 +326,37 @@ pub fn run_with(root: &Path, args: &[String], bundled: Option<&[u8]>) -> Result<
             import(root, &["--yaya-cache".into()], None, bundled, &[])
         }
         [action, name, source @ ..] if action == "find" => {
-            ensure!(!name.trim().is_empty(), "请输入姓名");
-            if find(&path, name, bundled.is_none())? {
+            let name = name.trim();
+            ensure!(!name.is_empty(), "请输入姓名");
+            let qualifiers = match source {
+                [t, team, g, generation] if t == "--team" && g == "--generation" => {
+                    ensure!(
+                        !team.trim().is_empty() && !generation.trim().is_empty(),
+                        "队伍和期数均不能为空"
+                    );
+                    Some((team.trim(), generation.trim()))
+                }
+                [] => None,
+                [flag] if flag == "--online" || flag == "--yaya-cache" => None,
+                [flag, _] if flag == "--from" => None,
+                _ => bail!("重名时请同时指定 --team 队伍 --generation 期数，单独查询本地名册"),
+            };
+            if find(&path, name, bundled.is_none(), qualifiers)? {
                 return Ok(());
             }
-            ensure!(!source.is_empty(), "名册未匹配，需核实姓名或名册日期");
+            ensure!(
+                qualifiers.is_none() && !source.is_empty(),
+                "名册未匹配，需核实姓名或名册日期"
+            );
             import(root, source, Some(true), bundled, &[])?;
             ensure!(
-                find(&path, name, bundled.is_none())?,
+                find(&path, name, bundled.is_none(), None)?,
                 "更新后仍未匹配，请核实姓名"
             );
             Ok(())
         }
         _ => bail!(
-            "用法为 init、refresh、find 姓名（可指定 --online、--from 完整名册.json 或 --yaya-cache）、import 完整名册.json 或 sync"
+            "用法为 init、refresh、find 姓名（重名时加 --team 队伍 --generation 期数，缺人时可指定 --online、--from 完整名册.json 或 --yaya-cache）、import 完整名册.json 或 sync"
         ),
     }
 }

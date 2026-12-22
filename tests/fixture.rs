@@ -84,7 +84,7 @@ fn main() {
             };
             print!("{}\n200", json!({"code":0,"data":data}));
         }
-        "upload" if args == ["--permit-version"] => println!("upload-v2"),
+        "upload" if args == ["--permit-version"] => println!("upload-v3+nav+stages"),
         "upload" => {
             assert!(
                 ["--submit", "--tid=137", "--copyright=1", "--is-only-self=0"]
@@ -107,6 +107,40 @@ fn main() {
                 args.iter().find_map(|s| s.strip_prefix("--title=")),
                 a["title"].as_str()
             );
+            let cookie = PathBuf::from(&args[1]);
+            if !cookie.ends_with("upload.json")
+                || serde_json::from_slice::<Value>(&fs::read(cookie).unwrap()).is_err()
+            {
+                std::process::exit(5)
+            }
+            let mut db = rusqlite::Connection::open(root.join("data/recordings.sqlite3")).unwrap();
+            let attempt = env::var("IDOLCUT_ATTEMPT").unwrap();
+            let end = state["stop_at"]
+                .as_i64()
+                .unwrap_or(if state["uncertain"] == true { 4 } else { 5 });
+            for stage in 1..=end {
+                let tx = db.transaction().unwrap();
+                if stage == 1 {
+                    tx.execute(
+                        "UPDATE uploader_permits SET consumed=1 WHERE attempt=? AND consumed=0",
+                        [&attempt],
+                    )
+                    .unwrap();
+                }
+                tx.execute("UPDATE submission_delivery SET stage=?1,bvid=?2,aid=?3 WHERE attempt=?4 AND stage=?1-1",
+                    rusqlite::params![stage,a["bvid"].as_str().filter(|_|stage==5), (stage==5).then(||a["aid"].to_string()),attempt]).unwrap();
+                tx.commit().unwrap();
+            }
+            if end < 4 {
+                let code = [
+                    "permit_rejected",
+                    "identity_before_upload",
+                    "video_upload_failed",
+                    "identity_before_submit",
+                ][end as usize];
+                eprintln!("IDOLCUT_FAILURE={code}");
+                std::process::exit(7)
+            }
             events("upload");
             if state["uncertain"] != true {
                 println!("投稿成功 {}", json!({"bvid":a["bvid"],"aid":a["aid"]}));
@@ -124,13 +158,27 @@ fn main() {
                 return;
             }
             assert_eq!(args[2], "season");
+            let file = PathBuf::from(&args[1]);
+            if !file.ends_with(if args[3] == "add" {
+                "addition.json"
+            } else {
+                "query.json"
+            }) || serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).is_err()
+            {
+                std::process::exit(5)
+            }
+            fs::write(file, b"rewritten by biliup").unwrap();
             let saved = root.join("episode");
             match args[3].as_str() {
                 "sections" => {
+                    if state["deny_sections"] == true {
+                        std::process::exit(6)
+                    }
+                    println!("login refreshed");
                     let episodes = if saved.exists() { vec![a] } else { vec![] };
                     println!(
                         "{}",
-                        json!({"season":{"id":1},"sections":[{"section":{"id":2},"episodes":episodes}]})
+                        json!({"season":{"id":1,"mid":state["uid"],"title":"合集"},"sections":[{"section":{"id":2,"title":"正片"},"episodes":episodes}]})
                     );
                 }
                 "add" => {

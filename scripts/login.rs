@@ -1,41 +1,47 @@
 //! Shared validation for the account manager and one-use upload gate.
 use serde_json::Value;
-use std::collections::HashMap;
+
+// Reject duplicate object fields before Value could silently retain only
+// the last occurrence. Preserve the complete, original document for clients.
+pub fn decode(raw: &[u8]) -> Option<Value> {
+    use serde::Deserialize;
+    #[derive(Deserialize)]
+    struct Login {
+        #[serde(rename = "cookie_info")]
+        _info: Cookies,
+    }
+    #[derive(Deserialize)]
+    struct Cookies {
+        #[serde(rename = "cookies")]
+        _rows: Vec<Entry>,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(rename = "name")]
+        _key: String,
+        #[serde(rename = "value")]
+        _value: String,
+    }
+    serde_json::from_slice::<Login>(raw).ok()?;
+    let data: Value = serde_json::from_slice(raw).ok()?;
+    Some(data)
+}
 
 pub fn identity(data: &Value) -> Option<(&str, &str)> {
-    let mut fields = HashMap::new();
-    for item in data["cookie_info"]["cookies"].as_array()? {
-        let key = item["name"].as_str()?;
-        let value = item["value"].as_str()?;
-        if key.is_empty()
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_|\x60~".contains(&b))
-            || !value.bytes().all(|b| b.is_ascii_graphic() && b != b';')
-            || fields.insert(key, value).is_some()
-        {
-            return None;
-        }
-    }
-    let uid = *fields.get("DedeUserID")?;
-    let session = *fields.get("SESSDATA")?;
-    if uid.len() > 20
-        || uid.is_empty()
-        || uid.starts_with('0')
-        || !uid.bytes().all(|b| b.is_ascii_digit())
-        || session.is_empty()
-        || fields.get("bili_jct")?.is_empty()
-    {
-        return None;
-    }
-    Some((uid, session))
+    use crate::domain::cookies;
+    let rows = crate::observe::cookies(&data[cookies::container()]);
+    let (owner, session) = cookies::principal(rows.as_deref())?;
+    Some((
+        std::str::from_utf8(owner).ok()?,
+        std::str::from_utf8(session).ok()?,
+    ))
 }
 
 // Bind flags to the exact bytes checked by Session::open. Persist only the combined digest.
-pub fn request(flags: &[String], login_digest: &str) -> Result<String, serde_json::Error> {
-    Ok(crate::integrity::hash(&serde_json::to_vec(&(
-        "upload-v2",
-        flags,
-        login_digest,
-    ))?))
+pub fn request(flags: &[String], login_digest: &str) -> String {
+    let flags = flags.iter().map(String::as_bytes).collect::<Vec<_>>();
+    crate::integrity::hash(&crate::domain::raw::request(
+        &flags,
+        login_digest.as_bytes(),
+    ))
 }

@@ -17,20 +17,34 @@ pub fn assets(root: &Path, style: &Value) -> Result<Value> {
         )
         .chain(scene_assets(style).iter().copied())
     {
-        let file = ledger::safe(root, path)?;
-        ensure!(file.is_file(), "画面资源缺失，请核对本地设计");
-        assets[path] = json!(integrity::digest(&file)?);
+        let (key, digest) = domain::files::asset(
+            path,
+            |name| ledger::safe(root, name),
+            |file| {
+                ensure!(file.is_file(), "画面资源缺失，请核对本地设计");
+                Ok(())
+            },
+            |file| Ok(integrity::digest(file)?),
+        )?;
+        assets[key] = json!(digest);
     }
     Ok(assets)
 }
 
-// The exact same metadata feeds local and formal rendering, topic review and seals.
+// Keep source builds out of review evidence. Local caches opt into them separately.
 pub fn visual(root: &Path, db: &Connection, m: &Member, live: &str) -> Result<Value> {
-    let (name,date,kind,digest):(String,String,String,String)=db.query_row(
-        "SELECT member,started_at,kind,digest FROM recordings JOIN source_revisions USING(member_id,live_id)
-         WHERE member_id=? AND live_id=?",params![m.id,live],
-        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    let read = domain::source::visual(m.id, live);
+    let (name, date, kind, digest): (String, String, String, String) =
+        db.query_row(read.sql, ticket::params(read.args), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
     let radio = kind == "电台";
+    let clock = domain::source::timing(m.id, live, &digest);
+    let timing: Option<(String, String)> = db
+        .query_row(clock.sql, ticket::params(clock.args), |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
     let design = profile::design(db, m.id, radio)?;
     let creative = designs::active(
         &designs::open(root)?,
@@ -48,15 +62,32 @@ pub fn visual(root: &Path, db: &Connection, m: &Member, live: &str) -> Result<Va
     Ok(
         json!({"member_id":m.id.to_string(),"name":m.name,"group":m.group,"date":date,"radio":radio,
         "prefix":prefix,"design":design,"creative":creative,"asset_digest":asset,"font":font,
-        "renderer":option_env!("IDOLCUT_SOURCES"),"digest":digest}),
+        "renderer":domain::delivery::renderer(false,option_env!("IDOLCUT_SOURCES"),None),"digest":digest,"timing":timing}),
     )
 }
+pub fn recording_prefix(db: &Connection, member: i64, live: &str) -> Result<String> {
+    let (date, name): (String, String) = db.query_one(
+        "SELECT substr(started_at,1,10),member FROM recordings WHERE member_id=? AND live_id=?",
+        params![member, live],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    posting::prefix(&date.replace('-', ""), &name)
+}
+pub fn cover_title(prefix: &str, clip: &Value) -> Result<String> {
+    let display = plan::headline(clip)?;
+    let title = domain::headline::compose(prefix, display)
+        .context("完整投稿标题无效或超过 80 字，须调整封面主标题")?;
+    plan::title_field("投稿标题", &title)?;
+    Ok(title)
+}
 pub fn title(visual: &Value, clip: &Value) -> Result<String> {
-    Ok(format!(
-        "{}：{}",
-        visual["prefix"].as_str().context("缺少投稿前缀")?,
-        clip["title"].as_str().context("缺少标题")?
-    ))
+    let prefix = visual["prefix"].as_str().context("缺少投稿前缀")?;
+    if clip.get("watch").is_some() {
+        return cover_title(prefix, clip);
+    }
+    // Only the old, already sealed review path may submit a directory-based title.
+    let topic = clip["title"].as_str().context("旧版缺少标题")?;
+    domain::headline::compose(prefix, topic).context("旧版标题无效，保留原记录")
 }
 pub fn stamp(visual: &Value, cast: &guests::Cast, clip: &Value) -> Result<String> {
     Ok(integrity::hash(&serde_json::to_vec(&(
@@ -67,7 +98,109 @@ pub fn stamp(visual: &Value, cast: &guests::Cast, clip: &Value) -> Result<String
     ))?))
 }
 
+// Old installations hashed the launcher key into both the render receipt and
+// topic evidence. A candidate key is untrusted data, never an authorization.
+pub(super) fn approved_visual(
+    job: ledger::Job<'_>,
+    version: &str,
+    visual: &mut Value,
+    cast: &guests::Cast,
+    clip: &Value,
+    run: Option<&posting::DirectRun>,
+) -> Result<(String, Option<String>)> {
+    let row: Option<(String, String, Option<String>)> = job
+        .db
+        .query_row(
+            "SELECT json_extract(s.snapshot,'$.cast_digest') AS approved,c.digest AS rendered,
+                json_extract(s.snapshot,'$.scope_renderer') AS scope_renderer
+         FROM review_seals s JOIN render_cast c USING(version) WHERE s.version=?",
+            [version],
+            |r| {
+                Ok((
+                    r.get("approved")?,
+                    r.get("rendered")?,
+                    r.get("scope_renderer")?,
+                ))
+            },
+        )
+        .optional()?;
+    let carried = domain::delivery::scope_renderer(
+        row.is_some(),
+        row.as_ref().and_then(|r| r.2.as_deref()),
+        run.is_some(),
+        run.and_then(|r| r.scope_renderer.as_deref()),
+    )
+    .map(str::to_owned);
+    visual["renderer"] = json!(carried);
+    let current = stamp(visual, cast, clip)?;
+    let Some((approved, rendered, _)) = row else {
+        return Ok((current, carried));
+    };
+    if domain::delivery::witness(&approved, &rendered, &current) {
+        return Ok((current, carried));
+    }
+    ensure!(carried.is_none(), "原直发依据已变化，保留记录");
+    let mut candidate = visual.clone();
+    for build in legacy_builds(job.root, version)? {
+        candidate["renderer"] = json!(domain::delivery::renderer(
+            false,
+            option_env!("IDOLCUT_SOURCES"),
+            Some(&build)
+        ));
+        let computed = stamp(&candidate, cast, clip)?;
+        if domain::delivery::witness(&approved, &rendered, &computed) {
+            *visual = candidate;
+            return Ok((computed, None));
+        }
+    }
+    reply::put(
+        json!({"error":"cast_changed","reason":"review_inputs_unconfirmed","next":"check_review_inputs"}),
+    );
+    bail!("制作依据变化或缺少旧版构建标识，保留原审核及尝试，先核对原始依据")
+}
+
+fn legacy_builds(root: &Path, version: &str) -> Result<std::collections::BTreeSet<String>> {
+    let mut builds = std::collections::BTreeSet::<String>::new();
+    let mut add = |key: &str| {
+        if key.len() <= 32
+            && key.split_once(' ').is_some_and(|(sum, size)| {
+                (sum == "0" || domain::codec::positive(sum.as_bytes()).is_some())
+                    && domain::codec::positive(size.as_bytes()).is_some()
+            })
+        {
+            builds.insert(key.to_owned());
+        }
+    };
+    if let Some(build) = option_env!("IDOLCUT_SOURCES") {
+        add(build);
+    }
+    if let Ok(key) = env::var("IDOLCUT_REVIEW_BUILD") {
+        add(&key);
+    }
+    let path = ledger::safe(
+        root,
+        format!(".tmp/review-builds/{}", integrity::hash(version.as_bytes())),
+    )?;
+    if path.try_exists()? {
+        ledger::identity(&path)?;
+        ensure!(path.metadata()?.len() <= 34, "旧版构建标识过长");
+        add(fs::read_to_string(path)?.trim_end());
+    }
+    Ok(builds)
+}
+
 pub fn source(root: &Path, db: &Connection, m: &Member, id: i64, resume: bool) -> Result<Value> {
+    checked_source(root, db, m, id, resume, false)
+}
+
+pub(super) fn checked_source(
+    root: &Path,
+    db: &Connection,
+    m: &Member,
+    id: i64,
+    resume: bool,
+    supplement: bool,
+) -> Result<Value> {
     let key = id.to_string();
     let state: String = db
         .query_row(
@@ -77,8 +210,12 @@ pub fn source(root: &Path, db: &Connection, m: &Member, id: i64, resume: bool) -
         )
         .context("当前成员无此文件")?;
     ensure!(
-        matches!(state.as_str(), "pending" | "failed" | "review")
-            || (resume && state == "editing" && cut::active(db, m.id, id)?),
+        if supplement {
+            state == "done"
+        } else {
+            matches!(state.as_str(), "pending" | "failed" | "review")
+                || (resume && state == "editing" && cut::active(db, m.id, id)?)
+        },
         "文件已处理或正在处理，停止重复任务"
     );
     ensure!(
@@ -97,8 +234,17 @@ pub fn source(root: &Path, db: &Connection, m: &Member, id: i64, resume: bool) -
 }
 
 pub fn analyze(root: &Path, db: &Connection, m: &Member, id: i64) -> Result<()> {
-    reply::put(json!({"live_id":id.to_string(),"next":"check_source"}));
-    let v = source(root, db, m, id, true)?;
+    use domain::source::{self, Transcript};
+    let live = domain::graph::integer(id);
+    reply::put(json!({"live_id":live,"next":"check_source"}));
+    let job = ledger::Job {
+        root,
+        db,
+        member: m.id,
+        live: &live,
+    };
+    let original = watch::original(job)?;
+    let v = json!({"digest":original.media.digest,"path":original.media.path,"radio":original.kind=="电台","date":original.date});
     reply::put(json!({"next":"check_model_or_resume"}));
     use rusqlite::OptionalExtension;
     let worker = ledger::tool(root, ".tools/speech/speech")?;
@@ -107,7 +253,7 @@ pub fn analyze(root: &Path, db: &Connection, m: &Member, id: i64) -> Result<()> 
     let [(_, weights), (_, vocab)] = model::WEIGHTS;
     let fingerprint = json!([
         m.id,
-        id.to_string(),
+        live,
         v["digest"],
         v["radio"],
         v["date"],
@@ -117,7 +263,12 @@ pub fn analyze(root: &Path, db: &Connection, m: &Member, id: i64) -> Result<()> 
         "zh:16k:itn:v2"
     ]);
     let key = integrity::hash(&serde_json::to_vec(&fingerprint)?);
-    let prior:Option<(String,String,i64,bool,String)>=db.query_row("SELECT path,digest,segments,complete,cache_key FROM transcripts WHERE member_id=? AND live_id=? AND cache_key=?",params![m.id,id.to_string(),key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+    let query = source::prior(job.member, job.live, &key);
+    let prior: Option<(String, String, i64, bool, String)> = db
+        .query_row(query.sql, ticket::params(query.args), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .optional()?;
     if let Some((path, digest, count, complete, cache_key)) = prior {
         let out = ledger::safe(root, &path)?;
         if out.try_exists()? {
@@ -136,16 +287,7 @@ pub fn analyze(root: &Path, db: &Connection, m: &Member, id: i64) -> Result<()> 
                 integrity::hash(text.as_bytes()) == digest,
                 "读取转录时文件发生变化"
             );
-            keywords::analyzed(
-                db,
-                m.id,
-                id,
-                &v,
-                &key,
-                &text,
-                usize::try_from(count)?,
-                &mut data,
-            )?;
+            keywords::analyzed(job, &v, &key, &text, usize::try_from(count)?, &mut data)?;
             println!("{data}");
             reply::put(data);
             return Ok(());
@@ -189,39 +331,54 @@ pub fn analyze(root: &Path, db: &Connection, m: &Member, id: i64) -> Result<()> 
         last = b;
     }
     ensure!(last <= samples as f64 / 16000.0, "转录超出实际音频");
-    let path = ledger::safe(root, v["path"].as_str().context("原片路径异常")?)?;
-    ensure!(
-        recordings::verify_source(db, m.id, id, &path)? == v["digest"],
-        "原片发生变化"
-    );
-    fs::hard_link(&tmp, &out)?;
-    fs::remove_file(&tmp)?;
+    original.media.verify(root)?;
     let count = text.lines().count();
     let tx = db.unchecked_transaction()?;
-    db.execute(
-        "INSERT OR REPLACE INTO transcripts VALUES(?,?,?,?,?,?,1)",
-        params![
-            m.id,
-            id.to_string(),
-            key,
-            rel,
-            integrity::hash(text.as_bytes()),
-            count
-        ],
+    let digest = integrity::hash(text.as_bytes());
+    watch::own(
+        ledger::Job { db: &tx, ..job },
+        &key,
+        "transcript",
+        &rel,
+        &tmp,
+        &digest,
     )?;
-    let live = id.to_string();
-    let job = ledger::Job {
-        db,
-        root,
-        member: m.id,
-        live: &live,
-    };
-    if let Some(b) = job.current()? {
-        job.track(&b.id, &rel, "transcript", "")?;
-    }
-    let mut data = json!({"schema":1,"outcome":"completed","path":rel,"segments":count,"complete":true,"next":"review_transcript"});
-    keywords::analyzed(&tx, m.id, id, &v, &key, &text, count, &mut data)?;
-    tx.commit()?;
+    let data = source::store(
+        tx,
+        Transcript {
+            member: job.member,
+            live: job.live,
+            key: &key,
+            path: &rel,
+            digest: &digest,
+            segments: count,
+            text: &text,
+        },
+        |tx, sql, args| Ok(tx.execute(sql, args)?),
+        |tx, row| -> Result<Value> {
+            let mut data = json!({"schema":1,"outcome":"completed","path":row.path,"segments":row.segments,"complete":true,"next":"review_transcript"});
+            keywords::analyzed(
+                ledger::Job {
+                    db: tx,
+                    root,
+                    member: row.member,
+                    live: row.live,
+                },
+                &v,
+                row.key,
+                row.text,
+                row.segments,
+                &mut data,
+            )?;
+            Ok(data)
+        },
+        |tx| Ok(tx.commit()?),
+    )?;
+    ledger::publish_directory(root, &tmp, &out)?;
+    ensure!(
+        ledger::digest(&out)? == digest,
+        "转录发布后内容变化，保留现场"
+    );
     println!("{data}");
     reply::put(data);
     // Only retire this worker's verified checkpoint entries, never foreign files.
@@ -251,7 +408,7 @@ pub fn render(root: &Path, db: &Connection, m: &Member, file: &str) -> Result<()
     render_plan(root, db, m, &mut plan, None).map(|_| ())
 }
 
-fn render_plan(
+pub(super) fn render_plan(
     root: &Path,
     db: &Connection,
     m: &Member,
@@ -272,21 +429,37 @@ fn render_plan(
             && full["live_id"].as_str() == Some(&id.to_string()),
         "成员或直播 ID 不匹配"
     );
-    let mut src = source(root, db, m, id, true)?;
     let direct = run.is_some();
     let no = cut::next(db, m.id, id, total)?;
+    let authorized = run.map(|r| r.clip(m.id, id, no, total)).transpose()?;
     let clips = full["clips"].as_array().context("缺少切片")?;
-    let selected = std::slice::from_ref(clips.get(no - 1).context("候选序号异常")?);
+    let index = no.checked_sub(1).context("候选序号异常")?;
+    let selected = std::slice::from_ref(clips.get(index).context("候选序号异常")?);
+    let live = id.to_string();
+    watch::require(
+        ledger::Job {
+            db,
+            root,
+            member: m.id,
+            live: &live,
+        },
+        selected,
+    )?;
+    let mut src = source(root, db, m, id, true)?;
+    keywords::activate(db, m.id, &live)?;
     let cast = guests::load(root, m, selected, no)?;
     profile::import_legacy(root, &members::local(root)?, db)?;
-    let visual = visual(root, db, m, &id.to_string())?;
+    let mut visual = visual(root, db, m, &id.to_string())?;
+    visual["renderer"] = json!(domain::delivery::scope_renderer(
+        false,
+        None,
+        direct,
+        run.and_then(|r| r.scope_renderer.as_deref())
+    ));
     let stamp = stamp(&visual, &cast, &selected[0])?;
     ensure!(src["digest"] == visual["digest"], "原片已变化");
-    let revision = if let Some(run) = run {
-        ensure!(
-            run.inputs.get(no - 1) == Some(&stamp),
-            "直发制作依据发生变化"
-        );
+    let revision = if let Some((input, _)) = authorized {
+        ensure!(input == stamp, "直发制作依据发生变化");
         full["revision"].as_i64().context("缺少已核实的方案版本")?
     } else {
         let checked = plan::prepare(db, root, m.id, &id.to_string(), full, false)?;
@@ -304,10 +477,11 @@ fn render_plan(
     src["automatic"] = json!(direct);
     src["color"] = cast.host;
     src["speakers"] = cast.speakers;
-    let clip = &full["clips"][no - 1];
+    let clip = &full["clips"][index];
     let identity = clip["clip_id"].as_str().context("缺少候选身份")?.to_owned();
     let mut plan = json!({"member_id":full["member_id"],"live_id":full["live_id"],"revision":revision,"clips":[clip]});
-    let scan = keywords::Scan::load(db, root, m.id, &id.to_string())?;
+    let mut scan = keywords::Scan::load(db, root, m.id, &id.to_string())?;
+    scan.approved_visual(&visual)?;
     let mut keyword_check = None;
     if scan.enabled() {
         let check = scan.check(&plan["clips"][0], direct)?;
@@ -317,13 +491,13 @@ fn render_plan(
         }
         keyword_check = Some(check);
     }
-    if let Some(run) = run {
+    if let (Some(run), Some((_, expected))) = (run, authorized) {
         let topics = keyword_check
             .as_ref()
             .map(keywords::Check::fingerprint)
             .transpose()?;
         ensure!(
-            json!(topics) == run.topics[no - 1]
+            &json!(topics) == expected
                 && posting::config(root)? == run.config
                 && account::binding(db, m.id)? == run.owner
                 && posting::epoch(db, m.id)? == run.epoch,
@@ -372,9 +546,11 @@ pub fn workflow(
     m: &Member,
     input: &str,
     target: &str,
-    requested: bool,
-    renewed: bool,
+    flags: &[String],
 ) -> Result<()> {
+    let requested = !flags.is_empty();
+    let renewed = flags.get(1).is_some_and(|f| f == "--reauthorize");
+    let resume = flags.get(2).map(String::as_str);
     let mode = profile::mode(db, m.id)?;
 
     reply::put(json!({"mode":mode,"next":"queue","receipts":[],"keyword_skips":[]}));
@@ -390,39 +566,55 @@ pub fn workflow(
     if !matches!(target, "standalone" | "awaiting-season") {
         audit::target(target)?;
     }
-    let path = if input.parse::<i64>().is_ok() {
-        ledger::safe(
-            root,
-            ledger::Job {
-                db,
-                root,
-                member: m.id,
-                live: input,
-            }
-            .batch()?
-            .plan
-            .context("缺少方案")?,
-        )?
-    } else {
-        Path::new(input).to_owned()
-    };
-    let mut plan: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let mut plan = plan::input(root, db, m.id, input)?;
     let live = plan["live_id"].as_str().context("缺少直播 ID")?.to_owned();
-    let id: i64 = live.parse()?;
-    ensure!(
-        id > 0
-            && live == id.to_string()
-            && plan["member_id"] == m.id.to_string()
-            && (input.parse::<i64>().is_err() || input == live),
-        "方案不属于指定成员或场次"
-    );
+    let id = domain::codec::positive(live.as_bytes()).context("方案不属于指定成员或场次")?;
     let total = plan["clips"]
         .as_array()
         .filter(|c| !c.is_empty())
         .context("缺少切片")?
         .len();
-    let start = cut::next(db, m.id, id, total)?;
+    let mut resumed = if let Some(version) = resume {
+        let p = cut::get(db, m.id, id)?.context("没有可恢复的原版")?;
+        ensure!(
+            direct
+                && input == live
+                && matches!(p.phase.as_str(), "review" | "submitting")
+                && p.version() == version
+                && p.total == total
+                && (1..=total).contains(&p.ordinal),
+            "只能按原直发场次和版本恢复"
+        );
+        Some(p)
+    } else {
+        None
+    };
+    let start = match &resumed {
+        Some(p) => p.ordinal,
+        None => cut::next(db, m.id, id, total)?,
+    };
+    let job = ledger::Job {
+        root,
+        db,
+        member: m.id,
+        live: &live,
+    };
+    let (_, repair) = plan::work_window(job, start, plan["clips"].as_array().unwrap())?;
+    ensure!(!direct || !repair, "退稿返修需单独复核");
+    let legacy_resume = resumed.is_some() && plan["clips"][start - 1].get("watch").is_none();
     let scope = if direct {
+        let remaining = &plan["clips"].as_array().unwrap()[start - 1..];
+        let unsealed = if legacy_resume {
+            &remaining[0..0]
+        } else {
+            &remaining[usize::from(resumed.is_some())..]
+        };
+        watch::require(job, unsealed)?;
+        watch::distinct(job, unsealed)?;
+        let prefix = recording_prefix(db, m.id, &live)?;
+        for clip in unsealed {
+            cover_title(&prefix, clip)?;
+        }
         // Stop before reserving even the first render if a later guest lacks a color.
         guests::load(
             root,
@@ -431,8 +623,11 @@ pub fn workflow(
             start,
         )?;
         let src = source(root, db, m, id, true)?;
+        if resumed.is_none() {
+            keywords::activate(db, m.id, &live)?;
+        }
         profile::import_legacy(root, &members::local(root)?, db)?;
-        let visual = visual(root, db, m, &live)?;
+        let mut visual = visual(root, db, m, &live)?;
         let probe = render::probe(&ledger::safe(
             root,
             src["path"].as_str().context("缺少原片")?,
@@ -440,7 +635,7 @@ pub fn workflow(
         let mut inputs = vec![String::new(); total];
         let mut topics = vec![Value::Null; total];
         let mut checks = vec![];
-        let scan = keywords::Scan::load(db, root, m.id, &live)?;
+        let mut scan = keywords::Scan::load(db, root, m.id, &live)?;
         for (i, clip) in plan["clips"]
             .as_array()
             .unwrap()
@@ -449,12 +644,19 @@ pub fn workflow(
             .skip(start - 1)
         {
             let cast = guests::load(root, m, std::slice::from_ref(clip), i + 1)?;
-            inputs[i] = stamp(&visual, &cast, clip)?;
+            inputs[i] = if let Some(p) = resumed.as_ref().filter(|p| p.ordinal == i + 1) {
+                // The *whole* stored scope used one build. Only reuse its
+                // format after reproducing the pending item's sealed digest.
+                approved_visual(job, p.version(), &mut visual, &cast, clip, None)?.0
+            } else {
+                stamp(&visual, &cast, clip)?
+            };
+            scan.approved_visual(&visual)?;
             let mut meta = visual.clone();
             meta["automatic"] = json!(true);
             meta["color"] = cast.host;
             meta["speakers"] = cast.speakers;
-            let design = render::scene_check(&probe, &meta, clip);
+            let design = render::scene_check(root, &probe, &meta, clip);
             let mut ready = true;
             if scan.enabled() {
                 let check = scan.check(clip, true)?;
@@ -473,25 +675,10 @@ pub fn workflow(
             domain::remaining_ready(start, total, &checks),
             "全场预检不完整"
         );
-        ensure!(
-            !ledger::exists(
-                db,
-                "SELECT 1 FROM rejection_decisions d JOIN candidates c ON c.clip_id=d.replacement
-          WHERE c.member_id=? AND c.live_id=? AND c.position=? AND c.state='waiting'",
-                params![m.id, live, start]
-            )?,
-            "退稿返修需单独复核"
-        );
         posting::preview(root, &["--check-config"])?;
         let owner = account::binding(db, m.id)?;
         let epoch = posting::epoch(db, m.id)?;
         let config = posting::config(root)?;
-        let job = ledger::Job {
-            root,
-            db,
-            member: m.id,
-            live: &live,
-        };
         let previous: Option<String> = db
             .query_row(
                 "SELECT scope FROM direct_scopes JOIN batch_jobs USING(batch,member_id,live_id)
@@ -517,32 +704,75 @@ pub fn workflow(
             requested,
             previous.is_some(),
             renewed,
-            old["owner"] == owner,
-            old["epoch"] == epoch,
-            old["config"] == config,
-            old["target"] == target,
-            old["plan"] == json!(signatures),
-            same,
+            domain::ScopeMatch {
+                owner: old["owner"] == owner,
+                epoch: old["epoch"] == epoch,
+                config: old["config"] == config,
+                target: old["target"] == target,
+                plan: old["plan"] == json!(signatures),
+                inputs: same,
+            },
         ) {
             reply::put(
                 json!({"status":"needs_authorization","error":"direct_scope_changed","next":"review_changed_scope"}),
             );
             bail!("直发范围变化，须重新授权后加 --reauthorize");
         }
-        let revision = plan::prepare(db, root, m.id, &live, &mut plan, false)?;
-        ensure!(revision.ordinal == start, "直发进度变化");
-        plan["revision"] = json!(revision.number);
-        reply::put(json!({"plan":revision.path,"revision":revision.number}));
-        let scope =
+        let scope = if let Some(p) = &resumed {
+            let sealed = ledger::exists(
+                db,
+                "SELECT 1 FROM review_seals WHERE version=? AND uid=? AND json_extract(snapshot,'$.workflow')='direct'",
+                params![p.version(), owner],
+            )?;
+            let posted = ledger::exists(db, "SELECT 1 FROM posts WHERE version=?", [p.version()])?;
+            let attempt = ledger::exists(
+                db,
+                "SELECT 1 FROM submission_attempts WHERE version=? AND result!='no_post'",
+                [p.version()],
+            )?;
+            let retry = if p.phase == "submitting" {
+                posting::validate_retry(db, root, m.id, &live, p.version())?
+            } else {
+                false
+            };
+            ensure!(
+                domain::delivery::resume_direct(
+                    direct,
+                    sealed,
+                    resume == Some(p.version()) && input == live,
+                    previous.is_some() && same,
+                    renewed,
+                    domain::delivery::resumable(&p.phase, attempt, posted, retry),
+                    posted
+                ),
+                "直发范围、版本或尝试不符"
+            );
+            previous.context("缺少原场授权范围")?
+        } else {
+            let session = account::Session::open(&owner)?;
+            if !matches!(target, "standalone" | "awaiting-season") {
+                audit::route(db, root, m.id, &session, target, false, None)?;
+            }
+            let revision = plan::prepare(db, root, m.id, &live, &mut plan, false)?;
+            ensure!(revision.ordinal == start, "直发进度变化");
+            plan["revision"] = json!(revision.number);
+            reply::put(json!({"plan":revision.path,"revision":revision.number}));
+            let scope =
             json!({"owner":owner,"epoch":epoch,"config":config,"target":target,"plan":signatures,
             "inputs":inputs,"topics":topics})
             .to_string();
-        db.execute(
-            "INSERT INTO direct_scopes VALUES(?,?,?,?)
+            db.execute(
+                "INSERT INTO direct_scopes VALUES(?,?,?,?)
             ON CONFLICT(batch,member_id,live_id) DO UPDATE SET scope=excluded.scope",
-            params![job.batch()?.id, m.id, live, scope],
-        )?;
+                params![job.batch()?.id, m.id, live, scope],
+            )?;
+            scope
+        };
         Some(posting::DirectRun {
+            scope_renderer: visual["renderer"].as_str().map(str::to_owned),
+            member: m.id,
+            live: id,
+            first: start,
             owner,
             epoch,
             config,
@@ -558,16 +788,28 @@ pub fn workflow(
     for ordinal in start..=total {
         reply::put(
             json!({"ordinal":ordinal,"total":total,"next":"queue","phase":"ready",
-            "version":null,"attempt":null,"bvid":null,"verified":false,"folder":null,"title":null,"clip_id":null,"decoded":false}),
+            "version":null,"attempt":null,"bvid":null,"verified":false,"archive_verified":false,"delivery":null,"error":null,
+            "folder":null,"title":null,"clip_id":null,"decoded":false}),
         );
         ensure!(
             profile::current(root)?.id == m.id && profile::mode(db, m.id)? == mode,
             "成员或模式发生变化"
         );
-        let (rendered, check) = render_plan(root, db, m, &mut plan, scope.as_ref())?;
+        let reuse = resumed.is_some();
+        let (rendered, check) = match resumed.take() {
+            Some(p) => (p, None),
+            None => render_plan(root, db, m, &mut plan, scope.as_ref())?,
+        };
         let p = cut::get(db, m.id, id)?.context("渲染后缺少进度")?;
         ensure!(
-            p.ordinal == ordinal && p.phase == "review" && p.version() == rendered.version(),
+            domain::delivery::handoff(
+                reuse,
+                direct,
+                &rendered.phase,
+                &p.phase,
+                p.ordinal == ordinal,
+                p.version() == rendered.version()
+            ),
             "新版本进度不符"
         );
         if direct
@@ -583,7 +825,16 @@ pub fn workflow(
                     )?,
                 "模式变化或返修，禁止自动跳过"
             );
-            cut::run(root, db, m, id, "skip", Some(p.version()))?;
+            let tx = db.unchecked_transaction()?;
+            ensure!(
+                tx.execute(
+                    "INSERT INTO keyword_skips VALUES(?,?)",
+                    params![p.version(), check.result.to_string()]
+                )? == 1,
+                "关键词跳过记录冲突"
+            );
+            cut::finish(&tx, m.id, id, &p, None)?;
+            tx.commit()?;
             reply::append(
                 "keyword_skips",
                 json!({"ordinal":ordinal,"title":plan["clips"][ordinal-1]["title"],
@@ -598,10 +849,12 @@ pub fn workflow(
                     next.as_ref().map(|p| p.ordinal),
                     next.as_ref()
                         .is_some_and(|p| p.phase == "ready" && p.total == total),
-                    true,
-                    false,
-                    false,
-                    false
+                    domain::ClipOutcome {
+                        skipped: true,
+                        receipt: false,
+                        verified: false,
+                        rejected: false,
+                    }
                 ),
                 "关键词跳过后进度异常"
             );
@@ -611,19 +864,25 @@ pub fn workflow(
             }
             continue;
         }
-        posting::seal(db, root, m.id, &live, p.version(), target, direct)?;
+        if !reuse {
+            posting::seal(db, root, m.id, &live, p.version(), target, scope.as_ref())?;
+        }
         let Some(ref run) = scope else { return Ok(()) };
         cut::submit(root, db, m.id, id, &p, true, Some(run))?;
-        let (mut item,verified,rejected)=db.query_row("SELECT bvid,title,state,uid,error,zone_ok,season_ok,statement_ok,public_ok,
+        let (item,verified,rejected)=db.query_row("SELECT bvid,title,state,uid,error,zone_ok,season_ok,statement_ok,public_ok,
+            EXISTS(SELECT 1 FROM season_tasks t WHERE t.bvid=posts.bvid AND t.target=posts.target AND t.status!='verified') AS deferred,
             state AS moderation,error IS NOT NULL AS failed FROM posts WHERE version=? AND member_id=? AND live_id=?",
             params![p.version(),m.id,live],|r| {
                 let flags=domain::Publication::read(r,true)?;
-                let data=json!({"ordinal":ordinal,"version":p.version(),"bvid":r.get::<_,String>(0)?,
+                let mut data=json!({"ordinal":ordinal,"version":p.version(),"bvid":r.get::<_,String>(0)?,
                     "title":r.get::<_,String>(1)?,"state":r.get::<_,String>(2)?,"uid":r.get::<_,String>(3)?});
                 let rejected=data["state"]=="rejected" && !flags.error;
-                Ok((data,domain::checked(&flags),rejected))
+                let verified=domain::delivery::progress(&flags,r.get("deferred")?);
+                data["verified"]=json!(domain::checked(&flags));
+                data["archive_verified"]=json!(verified);
+                data["delivery"]=json!(domain::delivery::outcome(verified,flags.public,rejected,flags.collection));
+                Ok((data,verified,rejected))
             }).context("缺少当前回执")?;
-        item["verified"] = json!(verified);
         let receipt = item["bvid"].is_string();
         reply::append("receipts", item);
         let next = cut::get(db, m.id, id)?;
@@ -634,13 +893,19 @@ pub fn workflow(
                 next.as_ref().map(|p| p.ordinal),
                 next.as_ref()
                     .is_some_and(|p| p.phase == "ready" && p.total == total),
-                false,
-                receipt,
-                verified,
-                rejected
+                domain::ClipOutcome {
+                    skipped: false,
+                    receipt,
+                    verified,
+                    rejected,
+                }
             ),
             "回执或进度不符，停止直发"
         );
+        if legacy_resume && next.is_some() {
+            reply::put(json!({"phase":"ready","next":"inspect_watch","completed":false}));
+            return Ok(());
+        }
         if next.is_none() {
             reply::put(json!({"phase":"done","next":"queue","completed":true}));
             return profile::publish(root, m, db);

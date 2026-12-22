@@ -953,13 +953,13 @@ dependencies = [
  "bon",
  "bytes",
  "clap",
- "cookie",
  "futures",
+ "icu_normalizer",
+ "libc",
  "rand 0.8.6",
  "reqwest",
  "reqwest-middleware",
  "reqwest-retry",
- "reqwest_cookie_store",
  "rusqlite",
  "serde",
  "serde_json",
@@ -967,7 +967,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
- "url",
 ]
 
 [[package]]
@@ -1498,18 +1497,6 @@ dependencies = [
  "tokio",
  "tracing",
  "wasmtimer",
-]
-
-[[package]]
-name = "reqwest_cookie_store"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "beb98c4d52ae6ceed18a0dff0564717623dd75fae08619ae0927332f0a81abbc"
-dependencies = [
- "bytes",
- "cookie_store",
- "reqwest",
- "url",
 ]
 
 [[package]]

@@ -7,7 +7,7 @@ Turn idol livestreams and audio-only shows into short clips with Codex. Give it 
 > [!IMPORTANT]
 > **This Skill does not provide livestream or radio recordings, playback links, or a built-in client for authenticating with a streaming service, listing replays or downloading them.**
 >
-> The bundled [Rust entry point](templates/project/live/src/replay.rs) reports that replay access is unconfigured. During full setup, Codex first checks your working project for existing tools. If needed and authorized, it follows the [integration guide](references/replay.md) to build and test Rust commands in your project. Codex only lists or downloads real replays within the scope of your search, download or editing request.
+> The bundled [Rust entry point](templates/project/live/src/replay.rs) reports that replay access is unconfigured. During full setup, Codex first checks your working project for existing tools. If needed and authorized, it follows the [integration guide](references/replay.md) to implement Rust commands and formal proofs in your project. Codex only lists or downloads real replays within the scope of your search, download or editing request.
 >
 > **Already have a recording?** You can edit it locally without connecting to a streaming service or entering a livestream token. If you only want local exports, you can also skip Bilibili sign-in.
 
@@ -46,7 +46,7 @@ Upgrades retire recognized legacy submission tools and keep non-executable backu
 
 > Both local steps are complete. 示例甲 and 示例乙 share the account I just signed into. Original work, contains AI-generated content.
 
-Codex looks up the member ID, group and team, and asks for clarification if names collide. To add another member later, give their name and select their colors locally. Each member uses one account. Members may share an account. Editing can start before binding. If a name is missing, Codex can refresh the [roster](references/roster.md) once with permission and try again. Roster access is independent of replay access. Installing Yaya is usually unnecessary. If no local roster is available and Cloudflare blocks the public roster, you can open Yaya, wait for the member list and reply “Loaded”, or supply a trusted full roster snapshot.
+Codex looks up the member ID, group and team. When members share a name, Codex checks both team and generation and uses the ID only after confirming a unique match. To add another member later, give their name and select their colors locally. Each member uses one account. Members may share an account. Editing can start before binding. If a name is missing, Codex can refresh the [roster](references/roster.md) once with permission and try again. Roster access is independent of replay access. Installing Yaya is usually unnecessary. If no local roster is available and Cloudflare blocks the public roster, you can open Yaya, wait for the member list and reply “Loaded”, or supply a trusted full roster snapshot.
 
 ## Try it
 
@@ -63,12 +63,15 @@ Use `./idolcut --version` to inspect the installed build. `./idolcut setup --jso
 | Resume my last batch. | Uses member and livestream IDs to recover progress, starting with any pending review or verification. |
 
 - **No results.** A successful, complete search with no video or audio replays and no local work to resume ends the task. Codex reports missing integration, expired credentials, failed searches and previously processed sessions separately.
-- **Review.** Say “Approve”, “Revise”, “Skip” or “Pause”. In the full workflow, approval authorizes posting the current version only. Codex can continue editing during moderation after verifying the post, fixed Entertainment category, declaration and collection. The `AI剪辑` tag is independent of the declaration. Approval in an edit-only task never triggers publication.
+- **Review.** Say “Approve”, “Revise”, “Skip” or “Pause”. In the full workflow, approval authorizes posting the current version only. Editing can continue during moderation after checking the post, category and declaration. The `AI剪辑` tag is independent of the declaration. Approval in an edit-only task never triggers publication.
+- **Recovery.** Confirmed collection names and IDs are stored locally. Each upload, lookup and addition uses its own login copy. Reuse the reviewed version only when the evidence rules out submission and the reviewed inputs are unchanged. Reconcile uncertain submissions on the original account. Keep receipts and resolve collection failures separately.
 - **No collection yet.** By default the first approved clip goes out on its own. After verification, Codex asks you once to create a collection named with the member’s name followed by `直播切片`. Reply “Created” and Codex will check for missing posts from this batch and add them. If collection membership is mandatory, Codex asks how to proceed before publishing.
 - **Rejected submissions.** Codex reports the reason and continues with other clips. Choose whether to revise or abandon the rejected clip. A revision needs fresh approval before submission as a new post. The original receipt stays on file.
 - **Cleanup.** Keep processing records and posting receipts in the database. After a batch finishes, remove eligible downloads, finished clips and exports once public posts are verified. Completed sessions stay marked as edited even when local videos are gone. Keep originals, designs, shared tools and files needed for moderation, rejection review, revisions or other sessions. Checks run on demand without polling. Ask to keep exports in advance if needed.
 
 Each numbered short-title folder contains `视频.mp4` and `封面.jpg`. Files and submission details are locked before review. Changes require a new review. Astra 6.3 is recommended. Check story interpretation and visual design when switching models.
+
+All members use multiline, fill-only captions with automatic phrase highlighting. Codex marks emphasis in the original speech. Rust animates the full caption within its bounds and times story illustrations independently. Video jump cuts crossfade only the camera layer. Keep K-pop artist names out of titles and cover headlines. Check the context and spelling variants alongside the bundled offline name checks.
 
 ## Requirements and data
 
@@ -80,11 +83,11 @@ Run `./idolcut setup --for local --json` for local editing. The other checks are
 
 ## Local verification
 
-Run the [offline tests](references/verification.md) from the root of the standalone Skill checkout. Cache the Rust dependencies first and provide FFmpeg, ffprobe and a Chinese font. Tests use synthetic media and local service doubles.
+Run the [formal proofs](references/verification.md) from the standalone Skill root. Retain automated test sources for static inventory only. See [native review](references/viewing.md) and [publishing](references/publishing.md#投稿核查) for the operational rules.
 
 ```sh
 mkdir -p .tmp
-TMPDIR="$PWD/.tmp" cargo test --offline --locked --manifest-path tests/Cargo.toml --target-dir .tmp/tests
+TMPDIR="$PWD/.tmp" verus --no-cheating --crate-type lib --out-dir .tmp scripts/domain/mod.rs
 ```
 
 ## License

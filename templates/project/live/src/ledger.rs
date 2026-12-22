@@ -7,6 +7,25 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(test)]
+pub fn sample_post(root: &Path) -> Result<(Connection, Value)> {
+    let db = recordings::open(root)?;
+    let clip = json!({"clip_id":"a","title":"原稿","parts":[[1,3]],"lines":[[1,2,"原声"]]});
+    db.execute("INSERT INTO batch_jobs(batch,member_id,live_id,plan,revision,created) VALUES('B',7,'42','plan.json',2,1)",[])?;
+    db.execute(
+        "INSERT INTO candidates VALUES('a','B',7,'42',1,?,'posted')",
+        [plan::signature(&clip)?],
+    )?;
+    db.execute_batch("INSERT INTO render_versions VALUES('v','a','folder');
+        INSERT INTO review_seals VALUES('v','7','{}',1);
+        INSERT INTO posts(version,uid,member_id,live_id,clip_id,bvid,aid,title,submitted,zone_ok,statement_ok,season_ok,state,public_ok)
+        VALUES('v','7',7,'42','a',printf('BV%010d',0),'21','原稿',1,1,1,1,'public',1);")?;
+    Ok((
+        db,
+        json!({"member_id":"7","live_id":"42","revision":2,"clips":[clip]}),
+    ))
+}
+
 impl domain::Publication {
     // Joined receipts can be missing. NULL never counts as a successful check.
     pub fn read(row: &rusqlite::Row<'_>, posted: bool) -> rusqlite::Result<Self> {
@@ -36,6 +55,10 @@ pub fn safe(root: &Path, rel: impl AsRef<Path>) -> Result<PathBuf> {
     let mut path = root.to_path_buf();
     let rel = rel.as_ref();
     ensure!(!rel.as_os_str().is_empty(), "空路径");
+    ensure!(
+        domain::wire::relative(rel.as_os_str().as_encoded_bytes()),
+        "项目路径无效"
+    );
     for part in rel.components() {
         ensure!(matches!(part, Component::Normal(_)), "项目路径无效");
         path.push(part);
@@ -60,17 +83,11 @@ pub fn tool(root: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 pub fn identity(path: &Path) -> Result<String> {
+    Ok(fingerprint(path)?.full)
+}
+pub fn fingerprint(path: &Path) -> Result<domain::files::Fingerprint> {
     let m = path.symlink_metadata()?;
-    ensure!(m.is_file() && m.nlink() == 1, "仅接受独立普通文件");
-    let ns = |s: i64, n: i64| s as i128 * 1_000_000_000 + n as i128;
-    Ok(format!(
-        "{}:{}:{}:{}:{}",
-        m.dev(),
-        m.ino(),
-        m.len(),
-        ns(m.mtime(), m.mtime_nsec()),
-        ns(m.ctime(), m.ctime_nsec())
-    ))
+    domain::files::identity(file_io::metadata(&m)).context("仅接受独立普通文件且需要有效文件时间")
 }
 pub fn exists(db: &Connection, sql: &str, args: impl Params) -> Result<bool> {
     Ok(db.prepare_cached(sql)?.exists(args)?)
@@ -198,15 +215,31 @@ pub fn produced(
     id: i64,
     product: Product,
 ) -> Result<()> {
-    let tx = db.unchecked_transaction()?;
+    let outer = db
+        .is_autocommit()
+        .then(|| db.unchecked_transaction())
+        .transpose()?;
+    let tx = db;
     let live = &id.to_string();
     let job = Job {
-        db: &tx,
+        db: tx,
         root,
         member,
         live,
     };
     let Some(batch) = job.current()? else {
+        let Product::Source(file) = product else {
+            bail!("成片缺少所属批次")
+        };
+        let rel = format!("Source/{}", component(file)?);
+        let sha:String=tx.query_one("SELECT digest FROM recordings JOIN source_revisions USING(member_id,live_id)
+            WHERE member_id=? AND live_id=? AND status='downloaded' AND filename=? AND source_path=? AND origin='download'
+            AND NOT EXISTS(SELECT 1 FROM manual_sources WHERE live_id=? OR filename=?)",
+            params![member,live,file,rel,live,file],|r|r.get(0))?;
+        watch::own(job, &sha, "source", &rel, &safe(root, &rel)?, &sha)?;
+        if let Some(tx) = outer {
+            tx.commit()?;
+        }
         return Ok(());
     };
     let batch = &batch.id;
@@ -216,7 +249,7 @@ pub fn produced(
             ensure!(
                 Path::new(&path).parent() == Some(Path::new("Source"))
                     && exists(
-                        &tx,
+                        tx,
                         "SELECT 1 FROM recordings WHERE member_id=? AND live_id=? AND status='downloaded' AND source_path=? AND filename=? AND NOT EXISTS(SELECT 1 FROM manual_sources WHERE live_id=? OR filename=?) AND NOT EXISTS(SELECT 1 FROM dependencies WHERE batch=? AND member_id=? AND live_id=? AND path=?)",
                         params![
                             member, live, path, file, live, file, batch, member, live, path
@@ -229,7 +262,7 @@ pub fn produced(
         Product::Output { dir, version } => {
             ensure!(
                 exists(
-                    &tx,
+                    tx,
                     "SELECT 1 FROM render_versions JOIN candidates USING(clip_id) WHERE version=? AND batch=? AND member_id=? AND live_id=? AND folder=?",
                     params![version, batch, member, live, dir]
                 )?,
@@ -252,7 +285,7 @@ pub fn produced(
                     owner == member && source == *live && target == dir,
                     package_evidence(&path)? == expected,
                     exists(
-                        &tx,
+                        tx,
                         "SELECT 1 FROM cut_progress WHERE version=? AND phase='rendering'",
                         [version]
                     )?
@@ -271,7 +304,10 @@ pub fn produced(
             }
         }
     }
-    Ok(tx.commit()?)
+    if let Some(tx) = outer {
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 // Resolve every parent relative to an open directory. No symlink traversal.
@@ -322,15 +358,16 @@ pub fn package_evidence(dir: &Path) -> Result<String> {
     Ok(json!([folder.strip_prefix(dir)?, files(&folder)?]).to_string())
 }
 pub fn verify_package(
-    db: &Connection,
-    member: i64,
-    live: &str,
+    job: Job<'_>,
     version: &str,
     dir: &str,
     folder: &Path,
     inputs: &str,
     same_clip: bool,
 ) -> Result<Value> {
+    let Job {
+        db, member, live, ..
+    } = job;
     let (uid, id, path, receipt, stamp): (i64, String, String, String, String) = db
         .query_row(
             "SELECT member_id,live_id,folder,evidence,digest FROM output_receipts

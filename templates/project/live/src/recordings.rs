@@ -2,28 +2,15 @@ use super::*;
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub fn open(root: &Path) -> Result<Connection> {
-    fs::create_dir_all(root.join("data"))?;
-    let db = Connection::open(root.join("data/recordings.sqlite3"))?;
-    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    ensure!(
-        domain::readable_schema(version),
-        "不支持的数据库版本，保留现状"
-    );
-    db.execute_batch("CREATE TABLE IF NOT EXISTS recordings(
-        live_id TEXT PRIMARY KEY NOT NULL, member_id INTEGER NOT NULL, member TEXT NOT NULL,
-        started_at TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
-        duration_sec INTEGER, filename TEXT NOT NULL,
-        status TEXT NOT NULL DEFAULT 'missing' CHECK(status IN ('missing','downloaded','invalid','failed')),
-        source_path TEXT, checked_at TEXT,
-        CHECK((status='downloaded')=(source_path IS NOT NULL))
-    );
-    CREATE TABLE IF NOT EXISTS verified_media(
-        live_id TEXT PRIMARY KEY REFERENCES recordings(live_id),
-        size_bytes INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
-        playlist_ms INTEGER NOT NULL, segments INTEGER NOT NULL);
-    CREATE INDEX IF NOT EXISTS by_member ON recordings(member,started_at);")?;
-    work::migrate(&db)?;
-    Ok(db)
+    domain::boundary::open_recordings(
+        root,
+        |base, name| Ok(fs::create_dir_all(base.join(name))?),
+        |base, name| Ok(Connection::open(base.join(name))?),
+        |db, sql, column| Ok(db.query_row(sql, [], |r| r.get(column))?),
+        || anyhow::anyhow!("不支持的数据库版本，保留现状"),
+        |db, sql| Ok(db.execute_batch(sql)?),
+        work::migrate,
+    )
 }
 
 pub fn remember(db: &Connection, row: &Live, name: &str, file: &str) -> Result<()> {
@@ -54,12 +41,10 @@ pub fn remember(db: &Connection, row: &Live, name: &str, file: &str) -> Result<(
             "回放身份、时间、类型或时长冲突，或该 ID 已登记手工原件，保留旧记录"
         );
     }
-    let changed=tx.execute("INSERT INTO recordings(live_id,member_id,member,started_at,kind,title,duration_sec,filename)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
-        ON CONFLICT(live_id) DO UPDATE SET member=excluded.member,
-        title=excluded.title,duration_sec=coalesce(excluded.duration_sec,duration_sec),
-        filename=excluded.filename WHERE recordings.member_id=excluded.member_id",
-        params![row.id.to_string(),row.uid,name,row.start.to_rfc3339(),if row.radio{"电台"}else{"视频"},row.title,row.seconds,file])?;
+    let live = row.id.to_string();
+    let date = row.start.to_rfc3339();
+    let write = domain::source::recording(row, &live, &date, name, file);
+    let changed = tx.execute(write.sql, ticket::params(write.args))?;
     ensure!(
         changed == 1,
         "直播 ID {} 与已登记的成员不一致，停止处理",
@@ -213,31 +198,42 @@ pub fn register_source(
     origin: &str,
     replace: bool,
 ) -> Result<String> {
-    use rusqlite::OptionalExtension;
-    let key = id.to_string();
+    use domain::source::{self, Revision};
+    let key = domain::graph::integer(id);
     let stamp = ledger::identity(path)?;
     let digest = ledger::digest(path)?;
     ensure!(stamp == ledger::identity(path)?, "素材核验中发生变化");
-    let old: Option<String> = db
-        .query_row(
-            "SELECT digest FROM source_revisions WHERE member_id=? AND live_id=?",
-            params![uid, key],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if old.as_ref().is_some_and(|d| *d != digest) {
-        ensure!(
-            replace
-                && !ledger::exists(
-                    db,
-                    "SELECT 1 FROM batch_jobs WHERE member_id=? AND live_id=? AND closed=0",
-                    params![uid, key]
-                )?,
-            "原片已变化，先核实来源和未结任务，确认后用 register … --replace"
-        );
-        db.execute("DELETE FROM verified_media WHERE live_id=?", [&key])?;
-    }
-    db.execute("INSERT INTO source_revisions VALUES(?,?,?,?,?,1) ON CONFLICT(member_id,live_id) DO UPDATE SET stamp=excluded.stamp,revision=revision+(digest<>excluded.digest),digest=excluded.digest,origin=excluded.origin",params![uid,key,digest,stamp,origin])?;
+    source::register(
+        db,
+        Revision {
+            member: uid,
+            live: &key,
+            digest: &digest,
+            stamp: &stamp,
+            origin,
+        },
+        |db, query, column| {
+            Ok(db
+                .query_row(query.sql, ticket::params(query.args), |r| r.get(column))
+                .optional()?)
+        },
+        |db, uid, key| -> Result<()> {
+            let allowed = source::replacement(
+                db,
+                uid,
+                key,
+                replace,
+                |db, q| ledger::exists(db, q.sql, ticket::params(q.args)),
+                |db, p| Ok(db.execute(p.sql, ticket::params(p.args))?),
+            )?;
+            ensure!(
+                allowed,
+                "原片已变化，先核实来源和未结任务，确认后用 register … --replace"
+            );
+            Ok(())
+        },
+        |db, write| Ok(db.execute(write.sql, ticket::params(write.args))?),
+    )?;
     Ok(digest)
 }
 pub fn verify_source(db: &Connection, uid: i64, id: i64, path: &Path) -> Result<String> {

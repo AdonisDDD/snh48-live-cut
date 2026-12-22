@@ -198,20 +198,20 @@ pub fn check(root: &Path, scope: Option<&str>) -> Result<()> {
         }
     }
     let ok = |k: &str| checks.get(k) == Some(&true);
-    let (replay, local, transcribe, publish, season) = domain::readiness(
-        ok("本地成员库"),
-        ok("current_member"),
-        ok("replay_adapter"),
-        ok("直播 Token"),
-        ok("ffmpeg") && ok("ffprobe"),
-        ok("member_palette"),
+    let (replay, local, transcribe, publish, season) = domain::readiness(domain::SetupChecks {
+        roster: ok("本地成员库"),
+        current: ok("current_member"),
+        adapter: ok("replay_adapter"),
+        token: ok("直播 Token"),
+        media: ok("ffmpeg") && ok("ffprobe"),
+        palette: ok("member_palette"),
         font,
-        ok(".tools/speech/speech") && ok("转录模型") && ok("词表"),
-        ok("member_binding"),
-        ok(".tools/upload"),
-        ok("publishing_settings"),
-        ok(".tools/biliup"),
-    );
+        speech: ok(".tools/speech/speech") && ok("转录模型") && ok("词表"),
+        binding: ok("member_binding"),
+        uploader: ok(".tools/upload"),
+        config: ok("publishing_settings"),
+        season: ok(".tools/biliup"),
+    });
     let mut tasks = json!({});
     for (task, available) in [
         ("local", local),

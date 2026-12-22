@@ -17,20 +17,9 @@ fn present(path: &Path) -> Result<bool> {
     Ok(path.metadata()?.len() > 0)
 }
 pub(crate) fn credential(value: &str) -> Result<&str> {
-    ensure!(
-        domain::credential_text(value.as_bytes()),
-        "凭据应为不含空格的单行文本"
-    );
-    Ok(value)
-}
-
-#[test]
-fn inputs() {
-    assert_eq!(credential("test").unwrap(), "test");
-    assert!(credential("a\nb").is_err());
-    assert!(credential("").is_err());
-    assert!(credential(" ").is_err());
-    assert!(component("../a").is_err());
+    let bytes =
+        domain::boundary::credential(value.as_bytes()).context("凭据应为不含空格的单行文本")?;
+    Ok(std::str::from_utf8(bytes)?)
 }
 
 fn token(root: &Path) -> Result<()> {

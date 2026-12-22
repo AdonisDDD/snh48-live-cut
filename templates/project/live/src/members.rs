@@ -9,7 +9,10 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
 }
 
 pub fn local(root: &Path) -> Result<Connection> {
-    let path = ledger::safe(root, "data/members.sqlite3")?;
+    if let Some(db) = control::inspection(root, domain::boundary::MEMBERS)? {
+        return Ok(db);
+    }
+    let path = ledger::safe(root, domain::boundary::MEMBERS)?;
     if path.try_exists()? && path.metadata()?.len() > 0 {
         let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let populated: bool = db
@@ -19,10 +22,10 @@ pub fn local(root: &Path) -> Result<Connection> {
             return Ok(db);
         }
     }
-    ensure!(
-        BUNDLED.is_some() || root.join("live/resources/members.json").is_file(),
-        "请先按名册指南建库"
-    );
+    // The importer uses the same source selection for init without flags.
+    if let domain::directory::Offline::Project(file) = domain::directory::offline(BUNDLED) {
+        ensure!(root.join(file).is_file(), "请先按名册指南建库");
+    }
     roster::run_with(root, &["init".into()], BUNDLED)?;
     Ok(Connection::open_with_flags(
         path,
@@ -31,7 +34,7 @@ pub fn local(root: &Path) -> Result<Connection> {
 }
 
 pub fn readonly(root: &Path, key: &str) -> Result<profile::Member> {
-    let path = ledger::safe(root, "data/members.sqlite3")?;
+    let path = ledger::safe(root, domain::boundary::MEMBERS)?;
     let db = if path.try_exists()? {
         Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
     } else {
@@ -49,64 +52,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn sync(db: &mut Connection, input: Value) -> Result<()> {
-        let (date, rows) = roster::snapshot::parse(input)?;
-        roster::snapshot::store(db, date, &rows, false, &[])
-    }
-
     fn sample(time: i64) -> Value {
         json!({"updatedAt":time,"data":{"roomId":[
             {"id":10,"ownerName":"甲","groupName":"A","team":"X","isInGroup":true},
             {"ownerName":"甲","groupName":"B","isInGroup":false}
         ]}})
-    }
-
-    #[test]
-    fn repeat_and_refresh() -> Result<()> {
-        let mut db = Connection::open_in_memory()?;
-        sync(&mut db, sample(1))?;
-        sync(&mut db, sample(1))?;
-        let counts: (i64, i64, i64) = db.query_row(
-            "SELECT count(*),count(id),count(team) FROM members WHERE owner_name='甲'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        assert_eq!(counts, (2, 1, 1));
-        let mut newer = sample(2);
-        newer["data"]["roomId"][0]["team"] = json!("Y");
-        sync(&mut db, newer)?;
-        assert_eq!(
-            db.query_row("SELECT team FROM members WHERE id=10", [], |r| r
-                .get::<_, String>(0))?,
-            "Y"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rejected_snapshot_preserves_previous_rows() -> Result<()> {
-        let mut db = Connection::open_in_memory()?;
-        sync(&mut db, sample(2))?;
-        assert!(sync(&mut db, sample(1)).is_err());
-        let mut empty = sample(3);
-        empty["data"]["roomId"] = json!([]);
-        assert!(sync(&mut db, empty).is_err());
-        let mut bad = sample(3);
-        bad["data"]["roomId"][1]
-            .as_object_mut()
-            .unwrap()
-            .remove("ownerName");
-        assert!(sync(&mut db, bad).is_err());
-        assert_eq!(
-            db.query_row("SELECT count(*) FROM members", [], |r| r.get::<_, i64>(0))?,
-            2
-        );
-        assert_eq!(
-            db.query_row("SELECT updated_ms FROM member_snapshot", [], |r| r
-                .get::<_, i64>(0))?,
-            2
-        );
-        Ok(())
     }
 
     #[test]

@@ -1,6 +1,9 @@
 //! Local command handling only. The project supplies the remote adapter.
 use super::*;
 use chrono::{Datelike, NaiveDate};
+use domain::listing;
+#[path = "../../../../scripts/domain/availability.rs"]
+mod availability;
 
 pub type Lookup = fn(&Path, NaiveDate, &profile::Member, &mut &'static str) -> Result<Vec<Live>>;
 
@@ -13,71 +16,55 @@ pub struct Query {
     pub kind: Option<bool>,
 }
 #[allow(dead_code)]
-pub(crate) fn numbered(rows: &[Live], only: Option<i64>) -> Result<Vec<(&Live, usize)>> {
-    let mut day = None;
-    let mut index = 0;
-    let mut chosen = Vec::new();
-    for row in rows {
-        let current = Some(row.start.date_naive());
-        index = domain::daily_number(index, current == day).context("场次编号越界")?;
-        day = current;
-        if only.is_none_or(|id| id == row.id) {
-            chosen.push((row, index));
-        }
-    }
-    ensure!(
-        only.is_none() || !chosen.is_empty(),
-        "指定直播 ID 不属于所选成员和日期范围"
-    );
-    Ok(chosen)
+pub(crate) fn numbered(
+    rows: &[Live],
+    only: Option<i64>,
+    kind: Option<bool>,
+) -> Result<Vec<(&Live, usize)>> {
+    let slots = rows.iter().map(Live::position).collect::<Vec<_>>();
+    listing::numbered_rows(rows, &slots, only, kind)
+        .context("清单顺序错误或指定直播 ID 不属于所选成员、日期范围和类型")
 }
 
-pub(crate) fn beijing_today(now: std::time::SystemTime) -> NaiveDate {
-    DateTime::<chrono::Utc>::from(now)
-        .with_timezone(&FixedOffset::east_opt(28800).unwrap())
-        .date_naive()
+pub(crate) fn beijing_today(now: std::time::SystemTime) -> Result<NaiveDate> {
+    let (prior, span) = match now.duration_since(std::time::UNIX_EPOCH) {
+        Ok(t) => (false, t),
+        Err(e) => (true, e.duration()),
+    };
+    domain::calendar::epoch_day(prior, span.as_secs(), span.subsec_nanos())
+        .and_then(NaiveDate::from_epoch_days)
+        .context("北京时间越界")
 }
 pub(crate) fn day_at(input: &str, today: NaiveDate) -> Result<NaiveDate> {
-    match input {
-        "today" | "今天" => Ok(today),
-        "yesterday" | "昨天" => today.pred_opt().context("日期越界"),
-        raw => {
-            let day = NaiveDate::parse_from_str(raw, "%Y-%m-%d")?;
-            ensure!(
-                day.to_string() == raw && day.year() > 0,
-                "日期须为 YYYY-MM-DD"
-            );
-            Ok(day)
-        }
-    }
+    resolve_day(
+        domain::listing::civil_day(input, input.as_bytes()).context("日期须为 YYYY-MM-DD")?,
+        today,
+    )
+}
+fn resolve_day(day: domain::listing::Day, today: NaiveDate) -> Result<NaiveDate> {
+    domain::listing::resolve(day, (today.year(), today.month(), today.day()))
+        .and_then(|(y, m, d)| NaiveDate::from_ymd_opt(y, m, d))
+        .context("日期越界")
+}
+pub(crate) fn date_text(day: NaiveDate) -> String {
+    domain::calendar::spelling(day.year(), day.month(), day.day())
+        .unwrap_or_else(|| day.to_string())
 }
 pub(crate) fn presence(out: &mut Value, rows: Option<&[Live]>) {
-    let mut video = 0;
-    let mut radio = 0;
-    if let Some(rows) = rows {
-        let items: Vec<_> = rows
-            .iter()
-            .map(|r| {
-                if r.radio {
-                    radio += 1;
-                } else {
-                    video += 1;
-                }
-                json!({
-                    "live_id":r.id.to_string(),
-                    "started_at":r.start.to_rfc3339(),
-                    "kind":if r.radio { "radio" } else { "live" }
-                })
+    let source = rows.map(|a| {
+        a.iter()
+            .map(|r| availability::Input {
+                id: r.id.to_string(),
+                start: r.start.to_rfc3339(),
+                radio: r.radio,
             })
-            .collect();
-        out["counts"] = json!({"live":video,"radio":radio,"total":items.len()});
-        out["items"] = json!(items);
+            .collect::<Vec<_>>()
+    });
+    if let Value::Object(fields) = json!(availability::project(source.as_deref())) {
+        for (key, value) in fields {
+            out[key] = value;
+        }
     }
-    let status = domain::replay_presence(rows.is_some(), video, radio);
-    out["complete"] = json!(status.is_some());
-    out["has_replay"] = json!(status.map(|v| v.0));
-    out["has_live"] = json!(status.map(|v| v.1));
-    out["has_radio"] = json!(status.map(|v| v.2));
 }
 pub fn check_live(args: &[String], lookup: Option<Lookup>) -> (Value, i32) {
     let mut out = json!({"schema":1,"intent":"check-live","timezone":"Asia/Shanghai","status":"unknown","member_id":null,"date":null,"counts":null,"items":null});
@@ -88,41 +75,41 @@ pub fn check_live(args: &[String], lookup: Option<Lookup>) -> (Value, i32) {
         out["status"] = json!("help");
         return (out, 0);
     }
+    let reject = |mut output: Value, error: domain::listing::Failure| {
+        output["error"] = json!(error.code);
+        output["next"] = json!(error.next);
+        (output, error.status)
+    };
+    let failure = |code: &'static str| {
+        let (next, status) = domain::listing::failure(code);
+        domain::listing::Failure { code, next, status }
+    };
     let Some(lookup) = lookup else {
-        out["error"] = json!("adapter_unavailable");
-        out["next"] = json!("configure_replay");
-        return (out, 3);
+        return reject(out, failure("adapter_unavailable"));
+    };
+    let tokens = args
+        .iter()
+        .map(|raw| domain::listing::token(raw, raw.as_bytes(), raw.trim()))
+        .collect::<Vec<_>>();
+    let parsed = match domain::listing::request(&tokens) {
+        Ok(q) => q,
+        Err(error) => return reject(out, error),
     };
     let mut code = "invalid_arguments";
     let answer = (|| -> Result<Vec<Live>> {
-        let mut day = None;
-        let mut key = None;
-        let mut json_flag = false;
-        let mut iter = args.iter().map(String::as_str);
-        while let Some(s) = iter.next() {
-            match s {
-                "--date" if day.is_none() => day = Some(iter.next().context("缺日期")?),
-                "--member" if key.is_none() => key = Some(iter.next().context("缺成员")?),
-                "--json" if !json_flag => json_flag = true,
-                k if !k.starts_with('-') && key.is_none() => key = Some(k),
-                _ => bail!("选项无效"),
-            }
-        }
-        let date = day_at(
-            day.unwrap_or("yesterday"),
-            beijing_today(std::time::SystemTime::now()),
-        )?;
-        out["date"] = json!(date.to_string());
+        let date = resolve_day(parsed.day, beijing_today(std::time::SystemTime::now())?)?;
+        out["date"] = json!(date_text(date));
         let root = env::current_dir()?.canonicalize()?;
         ensure!(Path::new(ROOT).canonicalize()? == root, "运行目录异常");
         code = "member_unresolved";
-        let user = match key {
+        let user = match parsed.member {
             Some(k) => k.trim().to_owned(),
             None => profile::current_id(&root)?,
         };
         ensure!(!user.is_empty(), "成员为空");
         let m = members::readonly(&root, &user)?;
-        out["member_id"] = json!(m.id.to_string());
+        let bytes = domain::codec::encode_id(m.id).context("无效成员 ID")?;
+        out["member_id"] = json!(String::from_utf8(bytes)?);
         out["member"] = json!(m.name);
         lookup(&root, date, &m, &mut code)
     })();
@@ -131,31 +118,24 @@ pub fn check_live(args: &[String], lookup: Option<Lookup>) -> (Value, i32) {
             presence(&mut out, Some(&rows));
             out["status"] = json!("ok");
             out["next"] = json!("none");
-            (out, 0)
+            (out, domain::boundary::query_exit(true, false, false))
         }
-        Err(_) => {
-            out["error"] = json!(code);
-            out["next"] = json!(match code {
-                "invalid_arguments" => "check_arguments",
-                "member_unresolved" => "specify_member_id",
-                "credentials_unavailable" => "configure_locally",
-                _ => "check_source",
-            });
-            (
-                out,
-                if matches!(code, "invalid_arguments" | "member_unresolved") {
-                    2
-                } else {
-                    3
-                },
-            )
-        }
+        Err(_) => reject(out, failure(code)),
     }
 }
 #[allow(dead_code)]
 pub fn run(
     root: &Path,
     args: &[String],
+    execute: impl FnOnce(&profile::Member, Query) -> Result<()>,
+) -> Result<()> {
+    run_with_resume(root, args, |_, _, _| Ok(()), execute)
+}
+#[allow(dead_code)]
+pub(crate) fn run_with_resume(
+    root: &Path,
+    args: &[String],
+    resume: impl FnOnce(&rusqlite::Connection, i64, i64) -> Result<()>,
     execute: impl FnOnce(&profile::Member, Query) -> Result<()>,
 ) -> Result<()> {
     let derived;
@@ -175,8 +155,10 @@ pub fn run(
         let local = DateTime::parse_from_rfc3339(&started)?
             .with_timezone(&FixedOffset::east_opt(28800).unwrap())
             .date_naive();
-        recordings::refresh(&db, root, m.id, id.parse()?)?;
-        if !recordings::needs_download(&db, m.id, id.parse()?)? {
+        let number = domain::codec::positive(id.as_bytes()).context("场次编号无效")?;
+        resume(&db, m.id, number)?;
+        recordings::refresh(&db, root, m.id, number)?;
+        if !recordings::needs_download(&db, m.id, number)? {
             reply::put(
                 json!({"outcome":"not_needed","member_id":m.id.to_string(),"live_id":id,"next":"status"}),
             );
@@ -197,7 +179,7 @@ pub fn run(
     let [action, day, name, options @ ..] = args else {
         bail!("用法：list|download YYYY-MM-DD 成员 [--to 结束日期] [--live-id 直播ID]")
     };
-    let today = beijing_today(std::time::SystemTime::now());
+    let today = beijing_today(std::time::SystemTime::now())?;
     let first = day_at(day, today)?;
     let mut kind = None;
     let mut end = None;
@@ -243,6 +225,78 @@ pub fn record(
     rows: &[Live],
     mut save: impl FnMut(&Path, &Live) -> Result<(bool, Option<media::Verified>)>,
 ) -> Result<()> {
+    record_prepared(root, member, q, rows, |db, path, row| {
+        let (new, verified) = save(path, row)?;
+        let tx = db.unchecked_transaction()?;
+        if new {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .context("缺少原片名")?;
+            store_download(&tx, root, member.id, row.id, name, verified, None)?;
+        } else {
+            ensure!(verified.is_none(), "复用原件不能补写下载凭据");
+        }
+        tx.commit()?;
+        Ok(())
+    })
+}
+#[allow(dead_code)]
+pub(crate) fn store_download(
+    db: &rusqlite::Connection,
+    root: &Path,
+    member: i64,
+    id: i64,
+    file: &str,
+    verified: Option<media::Verified>,
+    expected: Option<(&str, &str)>,
+) -> Result<()> {
+    ensure!(!db.is_autocommit(), "缺少下载登记事务");
+    let path = ledger::safe(root, format!("Source/{}", component(file)?))?;
+    let stamp = ledger::fingerprint(&path)?;
+    let sha = recordings::register_source(db, member, id, &path, "download", false)?;
+    if let Some((prior, digest)) = expected {
+        ensure!(
+            stamp.stable == prior && sha == digest,
+            "下载成品身份或摘要不一致"
+        );
+    }
+    if let Some(v) = verified {
+        ensure!(
+            path.metadata()?.len() == v.bytes
+                && v.duration_ms > 0
+                && v.playlist_ms > 0
+                && v.segments > 0,
+            "清单凭据不符"
+        );
+        db.execute("INSERT OR REPLACE INTO verified_media(live_id,size_bytes,duration_ms,playlist_ms,segments) VALUES(?,?,?,?,?)",rusqlite::params![id.to_string(),v.bytes,v.duration_ms,v.playlist_ms,v.segments])?;
+    } else {
+        db.execute(
+            "DELETE FROM verified_media WHERE live_id=?",
+            [id.to_string()],
+        )?;
+    }
+    recordings::mark(db, member, id, "downloaded", Some(file))?;
+    ensure!(
+        recordings::refresh(db, root, member, id)? == "downloaded"
+            && ledger::identity(&path)? == stamp.full,
+        "下载后复核失败"
+    );
+    ledger::produced(db, root, member, id, ledger::Product::Source(file))?;
+    ensure!(
+        ledger::identity(&path)? == stamp.full,
+        "原片在登记时发生变化"
+    );
+    Ok(())
+}
+#[allow(dead_code)]
+pub(crate) fn record_prepared(
+    root: &Path,
+    member: &profile::Member,
+    q: Query,
+    rows: &[Live],
+    mut save: impl FnMut(&rusqlite::Connection, &Path, &Live) -> Result<()>,
+) -> Result<()> {
     let name = component(&member.name)?;
     let Query {
         first,
@@ -251,11 +305,7 @@ pub fn record(
         kind,
         download,
     } = q;
-    let chosen: Vec<_> = numbered(rows, only)?
-        .into_iter()
-        .filter(|(row, _)| kind.is_none_or(|r| r == row.radio))
-        .collect();
-    ensure!(only.is_none() || !chosen.is_empty(), "指定类型不匹配");
+    let chosen = numbered(rows, only, kind)?;
     reply::put(
         json!({"member_id":member.id.to_string(),"first":first.to_string(),"last":last.to_string(),"count":chosen.len(),"items":[],"next":if chosen.is_empty(){"none"}else{"inspect_items"}}),
     );
@@ -300,33 +350,21 @@ pub fn record(
         let source = ledger::safe(root, "Source")?;
         fs::create_dir_all(&source)?;
         // 同名文件可能在查重和实际下载之间出现。复用原件时 save 不会请求地址。
-        let result = save(&source.join(&file), row).with_context(|| format!("处理 {file} 失败"));
+        let result =
+            save(&db, &source.join(&file), row).with_context(|| format!("处理 {file} 失败"));
         if result.is_err() {
-            recordings::mark(&db, member.id, row.id, "failed", None)?;
-        }
-        let (downloaded_here, verification) = result?;
-        let tx = db.unchecked_transaction()?;
-        if downloaded_here {
-            recordings::register_source(
-                &tx,
-                member.id,
-                row.id,
-                &source.join(&file),
-                "download",
-                false,
+            // A post-commit cache cleanup failure must not erase a receipt.
+            db.execute(
+                "UPDATE recordings SET status='failed',source_path=NULL,checked_at=datetime('now')
+                WHERE member_id=? AND live_id=? AND status<>'downloaded'",
+                rusqlite::params![member.id, row.id.to_string()],
             )?;
         }
-        if let Some(v) = verification {
-            db.execute("INSERT OR REPLACE INTO verified_media(live_id,size_bytes,duration_ms,playlist_ms,segments) VALUES(?,?,?,?,?)",rusqlite::params![row.id.to_string(),v.bytes,v.duration_ms,v.playlist_ms,v.segments])?;
-        }
+        result?;
         ensure!(
             recordings::refresh(&db, root, member.id, row.id)? == "downloaded",
             "下载后复核失败"
         );
-        tx.commit()?;
-        if downloaded_here {
-            ledger::produced(&db, root, member.id, row.id, ledger::Product::Source(&file))?;
-        }
         item["media_status"] = json!("downloaded");
         item["needs_download"] = json!(false);
         item["next"] = json!("analyze");
@@ -336,20 +374,4 @@ pub fn record(
         profile::publish(root, member, &db)?;
     }
     Ok(())
-}
-
-#[test]
-fn read_only_query_does_not_guess() {
-    let (unknown, code) = check_live(&[], None);
-    assert_eq!(code, 3);
-    assert!(unknown["has_replay"].is_null());
-    let (invalid, code) = check_live(
-        &["--date".into(), "2024-02-30".into()],
-        Some(|_, _, _, _| unreachable!()),
-    );
-    assert_eq!(code, 2);
-    assert_eq!(invalid["error"], "invalid_arguments");
-    let mut output = json!({});
-    presence(&mut output, Some(&[]));
-    assert_eq!(output["has_replay"], false);
 }

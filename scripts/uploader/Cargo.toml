@@ -15,22 +15,26 @@ path = "biliup/lib.rs"
 name = "upload"
 path = "upload.rs"
 
+[[bin]]
+name = "replace"
+path = "replace.rs"
+
 [features]
 default = ["cli"]
 cli = ["clap"]
 
 [dependencies]
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+libc = "0.2"
 rusqlite = { version = "0.37", features = ["bundled"] }
 sha2 = "0.11.3"
 base64 = "0.22"
 bon = "3.7.2"
 bytes = "1.10.1"
 clap = { version = "4", features = ["derive"], optional = true }
-cookie = "0.18.1"
 futures = "0.3.31"
 rand = "0.8"
 reqwest = { version = "0.13.4", features = ["cookies", "form", "query", "charset", "http2", "brotli", "gzip", "json", "stream"] }
-reqwest_cookie_store = "0.10.0"
 reqwest-middleware = { version = "0.5", features = ["json"] }
 reqwest-retry = "0.9"
 serde = { version = "1.0", features = ["derive"] }
@@ -38,4 +42,6 @@ serde_json = "1.0"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 tracing = "0.1"
-url = "2.5"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }

@@ -1,10 +1,19 @@
 //! Render one plan locally. FFmpeg handles the original pictures and sound.
 //! The Rust renderer paints the background, subtitles, waveform and cover.
+mod chapters;
+mod dynamics;
+mod marks;
+mod progression;
 mod scene;
 pub fn available_font(root: &std::path::Path) -> bool {
     scene::fonts(root).is_ok()
 }
 use anyhow::{Context, Result, ensure};
+pub use chapters::validate as validate_chapters;
+#[allow(unused_imports)]
+pub use chapters::{chapter, reaction, story};
+pub(crate) use marks::revise_marks;
+pub use scene::portrait_signature;
 #[allow(unused_imports)]
 pub use scene::{Canvas, Scene, TextArea, Wave, escape};
 use serde_json::Value;
@@ -15,132 +24,40 @@ use std::{
     process::{Command, Stdio},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Rate(u32, u32);
+use crate::domain::{Part, Rate, clock, graph, probe::Layout};
+
 impl Rate {
     fn fps(self) -> f64 {
         self.0 as f64 / self.1 as f64
     }
-    fn frames(self, ns: i64) -> Result<usize> {
-        let top = u128::try_from(ns)? * u128::from(self.0);
-        let bottom = u128::from(self.1) * 1_000_000_000;
-        ensure!(bottom > 0 && self.0 > 0, "无效帧率");
-        let (n, r) = (top / bottom, top % bottom);
-        crate::domain::round_frames(n.try_into()?, r.try_into()?, bottom.try_into()?)
-            .context("帧数溢出")
-    }
-    fn midpoint(self, local: usize) -> Result<i64> {
-        let top = (local as u128 * 2 + 1) * 500_000_000 * u128::from(self.1);
-        Ok(i64::try_from(top / u128::from(self.0))?)
-    }
-}
-
-#[derive(Debug)]
-struct Layout {
-    rate: Rate,
-    video: Option<[u32; 4]>,
-    wide: bool,
 }
 
 fn layout(probe: &Value, radio: bool, rect: &Value) -> Result<Layout> {
-    if radio {
-        return Ok(Layout {
-            rate: Rate(20, 1),
-            video: None,
-            wide: false,
-        });
-    }
-    let v = probe["streams"]
-        .as_array()
-        .context("缺少媒体流")?
-        .iter()
-        .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1)
-        .context("直播缺少视频流")?;
-    let mut w = v["width"].as_u64().context("没有画面宽度")?;
-    let mut h = v["height"].as_u64().context("没有画面高度")?;
-    if v["side_data_list"].as_array().is_some_and(|tags| {
-        tags.iter()
-            .any(|s| s["rotation"].as_i64().unwrap_or(0) % 180 != 0)
-    }) {
-        std::mem::swap(&mut w, &mut h);
-    }
-    let rate = ["avg_frame_rate", "r_frame_rate"]
-        .iter()
-        .find_map(|&key| {
-            let (n, d) = v[key].as_str()?.split_once('/')?;
-            let r = Rate(n.parse().ok()?, d.parse().ok()?);
-            (r.fps() > 0. && r.fps() <= 240.).then_some(r)
-        })
-        .context("无有效原片帧率")?;
-    let wide = w >= h;
-    let video = if rect.is_null() {
-        if wide {
-            [0, 0, 1920, 900]
-        } else {
-            [0, 0, 608, 1080]
-        }
-    } else {
-        serde_json::from_value::<[u32; 4]>(rect.clone()).context("video_rect 需为四个非负偶数")?
-    };
-    let [x, y, width, height] = video;
-    ensure!(
-        crate::domain::video_rect(x as usize, y as usize, width as usize, height as usize),
-        "人物区域超出画布或坐标、尺寸不是偶数"
-    );
-    Ok(Layout {
-        rate,
-        video: Some(video),
-        wide,
-    })
+    crate::domain::probe::read(&crate::plan::node(probe), radio, &crate::plan::node(rect))
+        .map_err(anyhow::Error::msg)
 }
 
 fn parts_for(clip: &Value, duration: i64, rate: Rate) -> Result<Vec<Part>> {
     let mut parts = vec![];
     for pair in clip["parts"].as_array().context("缺少剪点")? {
         let (a, b) = crate::plan::range(pair, duration)?;
-        parts.push(Part {
-            start_ns: a,
-            end_ns: b,
-            frames: rate.frames(b - a)?,
-        });
+        parts.push(clock::part(a, b, duration, rate).context("无效时长、帧率或帧时钟溢出")?);
     }
     ensure!(!parts.is_empty(), "至少需要一个切片区间");
     for (i, line) in clip["lines"].as_array().into_iter().flatten().enumerate() {
         let (a, b) = (crate::plan::nanos(&line[0])?, crate::plan::nanos(&line[1])?);
         ensure!(b <= duration, "第 {} 句超出原片", i + 1);
-        let mut visible = false;
-        for p in &parts {
-            if a >= p.end_ns || b <= p.start_ns {
-                continue;
-            }
-            let (mut lo, mut hi) = (0, p.frames);
-            while lo < hi {
-                let at = lo + (hi - lo) / 2;
-                if p.time(rate, at)? < a {
-                    lo = at + 1
-                } else {
-                    hi = at
-                }
-            }
-            if lo < p.frames && crate::domain::subtitle(a, b, p.time(rate, lo)?) {
-                visible = true;
-                break;
-            }
-        }
-        ensure!(visible, "第 {} 句没有可显示帧，请调整字幕或剪点", i + 1);
+        ensure!(
+            clock::any_visible(&parts, rate, a, b),
+            "第 {} 句没有可显示帧，请调整字幕或剪点",
+            i + 1
+        );
     }
     Ok(parts)
 }
 impl Part {
     fn time(&self, rate: Rate, local: usize) -> Result<i64> {
-        crate::domain::source_time(
-            self.start_ns,
-            self.end_ns,
-            rate.midpoint(local)?,
-            local,
-            self.frames,
-        )
-        .context("帧位置无效")
+        clock::time(self, rate, local).context("帧位置无效")
     }
 }
 fn duration_ns(data: &Value) -> Result<i64> {
@@ -178,7 +95,7 @@ fn cover_at(clip: &Value, radio: bool, duration: i64) -> Result<f64> {
     );
     Ok(at.unwrap_or_default() as f64 / 1e9)
 }
-pub fn scene_check(probe: &Value, meta: &Value, clip: &Value) -> Result<()> {
+pub fn scene_check(root: &Path, probe: &Value, meta: &Value, clip: &Value) -> Result<()> {
     let layout = layout(probe, meta["radio"] == true, &clip["art"]["video_rect"])?;
     let total = parts_for(clip, duration_ns(probe)?, layout.rate)?
         .iter()
@@ -196,6 +113,9 @@ pub fn scene_check(probe: &Value, meta: &Value, clip: &Value) -> Result<()> {
             total,
             fps: layout.rate.fps(),
         };
+        if cover && scene::pinned(&c) {
+            scene::verify_portrait(&c, &scene::fonts(root)?)?;
+        }
         scene::design(&c)?;
     }
     Ok(())
@@ -209,7 +129,7 @@ pub(crate) fn probe(path: &Path) -> Result<Value> {
             "file",
             "-show_streams",
             "-show_entries",
-            "format=duration",
+            "format=duration,start_time,format_name:format_tags=title",
             "-of",
             "json",
         ])
@@ -225,42 +145,29 @@ fn ffmpeg() -> Command {
     cmd
 }
 
-struct Part {
-    start_ns: i64,
-    end_ns: i64,
-    frames: usize,
-}
-
 impl Part {
     fn input(&self, cmd: &mut Command, path: &Path) -> Result<String> {
-        let (start, length) =
-            crate::domain::media_window(self.start_ns, self.end_ns).context("原声区间无效")?;
-        let length = format!("{length}us");
-        cmd.args([
-            "-ss",
-            &format!("{start}us"),
-            "-t",
-            &length,
-            "-protocol_whitelist",
-            "file",
-            "-i",
-        ])
-        .arg(path);
-        Ok(length)
+        let input = graph::input(self).context("原声区间无效")?;
+        cmd.args(input.args()).arg(path);
+        Ok(input.length)
     }
 }
 
-fn waveform(path: &Path, parts: &[Part], fps: f64) -> Result<Vec<u8>> {
+// Feed the waveform and the encoder the same pre-AAC audio.
+fn waveform(
+    path: &Path,
+    parts: &[Part],
+    rate: Rate,
+    levels: &[dynamics::Level],
+) -> Result<Vec<u8>> {
     let mut samples = Vec::new();
-    for part in parts {
+    ensure!(parts.len() == levels.len(), "缺少波形对应的音频测量");
+    for (i, part) in parts.iter().enumerate() {
         let mut cmd = ffmpeg();
-        let limit = part.input(&mut cmd, path)?;
-        let duration = part.frames as f64 / fps;
+        part.input(&mut cmd, path)?;
+        let sound = graph::sound(parts, i, rate, levels[i]).context("波形选段或时钟无效")?;
         let out = cmd
-            .args([
-                "-af",
-                &format!("atrim=duration={limit},aresample=8000,apad,atrim=duration={duration}"),
-            ])
+            .args(["-af", &sound])
             .args(["-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"])
             .output()?;
         ensure!(
@@ -272,7 +179,7 @@ fn waveform(path: &Path, parts: &[Part], fps: f64) -> Result<Vec<u8>> {
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|b| i16::from_le_bytes(*b).unsigned_abs()),
+                .map(|b| crate::domain::pcm::decode(b[0], b[1]).unsigned_abs()),
         );
     }
     let peaks: Vec<_> = (0..144)
@@ -295,23 +202,41 @@ fn cover(
     rect: Option<[u32; 4]>,
     output: &Path,
 ) -> Result<()> {
+    still(path, time, background, rect, output, None)
+}
+
+fn still(
+    path: &Path,
+    time: f64,
+    background: &[u8],
+    rect: Option<[u32; 4]>,
+    output: &Path,
+    cut: Option<(&Part, Rate, usize)>,
+) -> Result<()> {
     let mut cmd = ffmpeg();
     raw_input(&mut cmd, Rate(1, 1));
     if let Some([x, y, w, h]) = rect {
-        cmd.args([
-            "-ss",
-            &time.to_string(),
-            "-protocol_whitelist",
-            "file",
-            "-i",
-        ])
-        .arg(path);
+        let filters = if let Some((part, rate, local)) = cut {
+            let limit = part.input(&mut cmd, path)?;
+            format!(
+                "{},trim=start_frame={local}:end_frame={},setpts=PTS-STARTPTS",
+                graph::camera(&limit, part.frames, rate, w, h),
+                local + 1
+            )
+        } else {
+            cmd.args([
+                "-ss",
+                &time.to_string(),
+                "-protocol_whitelist",
+                "file",
+                "-i",
+            ])
+            .arg(path);
+            format!("trim=end_frame=1,setpts=PTS-STARTPTS,{}", graph::fit(w, h))
+        };
         // A fractional seek can leave the first decoded picture after t=0.
         // Align it with the single poster frame before overlaying.
-        let graph = format!(
-            "[1:V:0]trim=end_frame=1,setpts=PTS-STARTPTS,{}[still];[0:v][still]overlay={x}:{y}:shortest=1[out]",
-            fit(w, h)
-        );
+        let graph = format!("[1:V:0]{filters}[still];[0:v][still]overlay={x}:{y}:shortest=1[out]");
         cmd.args(["-filter_complex", &graph, "-map", "[out]"]);
     }
     cmd.args(["-frames:v", "1", "-q:v", "2", "-pix_fmt", "yuvj444p"])
@@ -339,87 +264,44 @@ fn stream(
 }
 
 fn raw_input(cmd: &mut Command, rate: Rate) {
-    cmd.args([
-        "-f",
-        "rawvideo",
-        "-pixel_format",
-        "rgba",
-        "-video_size",
-        "1920x1080",
-        "-framerate",
-        &format!("{}/{}", rate.0, rate.1),
-        "-i",
-        "pipe:0",
-    ]);
+    cmd.args(graph::raw(&graph::framerate(rate)));
 }
 
-fn fit(w: u32, h: u32) -> String {
-    format!(
-        "scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1"
-    )
+struct EncoderTarget<'a> {
+    file: &'a Path,
+    title: Option<&'a str>,
 }
 
-fn encoder(path: &Path, parts: &[Part], layout: &Layout, output: &Path) -> Result<Command> {
-    let mut cmd = ffmpeg();
-    let mut graph = Vec::new();
-    let mut audio = String::new();
-    let mut video = String::new();
-    let Rate(n, d) = layout.rate;
-    for (i, part) in parts.iter().enumerate() {
-        let frames = part.frames;
-        let duration = frames as f64 / layout.rate.fps();
-        let limit = part.input(&mut cmd, path)?;
-        if let Some([_, _, w, h]) = layout.video {
-            graph.push(format!("[{i}:V:0]trim=duration={limit},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=2,fps={n}/{d},{},trim=end_frame={frames},settb={d}/{n},setpts=N[v{i}]",fit(w,h)));
-            video += &format!("[v{i}]");
+impl<'a, P: AsRef<Path> + ?Sized> From<&'a P> for EncoderTarget<'a> {
+    fn from(path: &'a P) -> Self {
+        Self {
+            file: path.as_ref(),
+            title: None,
         }
-        // Trim each sound segment to the actual number of video frames.
-        graph.push(format!("[{i}:a:0]atrim=duration={limit},aresample=48000,apad,atrim=duration={duration},asetpts=PTS-STARTPTS,afade=t=in:d=0.045,afade=t=out:st={}:d=0.075[a{i}]",(duration-0.075).max(0.)));
-        audio += &format!("[a{i}]");
     }
-    let count = parts.len();
-    graph.push(format!("{audio}concat=n={count}:v=0:a=1[sound]"));
+}
+
+fn encoder<'a>(
+    path: &Path,
+    parts: &[Part],
+    layout: &Layout,
+    output: impl Into<EncoderTarget<'a>>,
+    levels: &[dynamics::Level],
+) -> Result<Command> {
+    let EncoderTarget { file, title } = output.into();
+    let plan = graph::compile(parts, layout.rate, levels, layout.video)
+        .context("音频测量、剪点数量或滤镜时钟无效")?;
+    let mut cmd = ffmpeg();
+    for part in parts {
+        part.input(&mut cmd, path)?;
+    }
     raw_input(&mut cmd, layout.rate);
-    graph.push(format!("[{count}:v]format=yuv420p[paper]"));
-    if let Some([x, y, _, _]) = layout.video {
-        // concat uses microseconds. Return to the canvas frame clock before
-        // overlay so rounding at the last frame cannot shorten a multi-cut.
-        graph.push(format!(
-            "{video}concat=n={count}:v=1:a=0,settb={d}/{n},setpts=N[face]"
-        ));
-        graph.push(format!("[paper][face]overlay={x}:{y}:shortest=1[out]"));
-    } else {
-        graph.push("[paper]null[out]".into());
+    cmd.args(plan.args());
+    if let Some(t) = title {
+        cmd.arg("-metadata")
+            .arg(crate::domain::headline::metadata(t));
     }
-    cmd.args([
-        "-filter_complex",
-        &graph.join(";"),
-        "-map",
-        "[out]",
-        "-map",
-        "[sound]",
-        "-c:v",
-        "libx264",
-        "-enc_time_base:v",
-        &format!("{d}:{n}"),
-        "-video_track_timescale",
-        &n.to_string(),
-        "-fps_mode:v",
-        "passthrough",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "17",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-movflags",
-        "+faststart",
-    ])
-    .arg(output);
+    cmd.arg(file);
     Ok(cmd)
 }
 
@@ -460,17 +342,47 @@ fn validate(path: &Path, frames: usize, rate: Rate) -> Result<()> {
     Ok(())
 }
 
-pub fn rounded_duration(ns: i64, fps: &str) -> Result<f64> {
-    let (n, d) = fps.split_once('/').context("缺少帧率")?;
-    let rate = Rate(n.parse()?, d.parse()?);
-    Ok(rate.frames(ns)? as f64 / rate.fps())
-}
-pub fn sample(root: &Path, meta: &Value, path: &Path, time: f64, out: &Path) -> Result<()> {
+use crate::domain::boundary::{SampleClock, sample_clock};
+
+pub fn sample(root: &Path, meta: &Value, path: &Path, ns: i64, out: &Path) -> Result<()> {
+    let time = ns as f64 / 1e9;
     let radio = meta["radio"] == true;
     let data = if radio { Value::Null } else { probe(path)? };
-    let layout = layout(&data, radio, &Value::Null)?;
+    let layout = layout(&data, radio, &meta["sample_clip"]["art"]["video_rect"])?;
     let fonts = scene::fonts(root)?;
-    let clip = serde_json::json!({"title":"设计预览","art":{"topic":"设计预览"},"parts":[[0,10]],"lines":[[0,10,"今天过得怎么样","今天"]]});
+    let supplied = meta["sample_clip"].is_object();
+    let clip = if supplied {
+        meta["sample_clip"].clone()
+    } else {
+        let mut sample = serde_json::json!({"title":"设计预览","art":{"topic":"设计预览"},"parts":[[0,10]],"lines":[[0,10,"今天过得怎么样"]]});
+        if !radio
+            && !layout.wide
+            && meta["design"]["chapter_templates"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|name| name == &meta["creative"]["name"]))
+        {
+            sample["art"]["chapters"] = serde_json::json!([{"at":0,"label":"题图位置示意",
+                "svg":"<rect x='5' y='5' width='590' height='290' rx='20' fill='none' stroke='#aaaaaa' stroke-width='2'/>"}]);
+        }
+        sample
+    };
+    crate::plan::check_titles(&clip)?;
+    let parts = if supplied {
+        parts_for(&clip, duration_ns(&data)?, layout.rate)?
+    } else {
+        vec![]
+    };
+    let clock = if supplied {
+        sample_clock(&parts, layout.rate, ns).context("预览时间须唯一落在保留剪点内且帧号有效")?
+    } else {
+        SampleClock {
+            total: 200,
+            frame: 100,
+            part: 0,
+            local: 0,
+            at: 5_000_000_000,
+        }
+    };
     let peaks = (0..180)
         .map(|i| (40 + (i * 37) % 160) as u8)
         .collect::<Vec<_>>();
@@ -482,24 +394,35 @@ pub fn sample(root: &Path, meta: &Value, path: &Path, time: f64, out: &Path) -> 
         cover: true,
         peaks: &peaks,
         accent: meta["color"]["main"].as_str().context("请先设置应援色")?,
-        total: 200,
-        fps: 20.,
+        total: clock.total,
+        fps: if supplied { layout.rate.fps() } else { 20. },
     };
+    scene::verify_portrait(&ctx, &fonts)?;
     cover(
         path,
-        time,
-        scene::paint(&ctx, &fonts, "今天过得怎么样")?.data(),
+        clip["cover_at"].as_f64().unwrap_or(time),
+        scene::paint(
+            &ctx,
+            &fonts,
+            if supplied {
+                clip["title"].as_str().unwrap_or_default()
+            } else {
+                "今天过得怎么样"
+            },
+        )?
+        .data(),
         ctx.video,
         &out.join("封面.jpg"),
     )?;
     ctx.cover = false;
-    let mut painter = scene::Painter::new(&ctx, &fonts)?;
-    cover(
+    let mut painter = scene::Painter::new(&ctx, &fonts, &progression::speech(root, meta)?)?;
+    still(
         path,
         time,
-        painter.frame(&ctx, 100, 0, 5_000_000_000)?,
+        painter.frame(clock.frame, clock.part, clock.at)?,
         ctx.video,
         &out.join("正片.jpg"),
+        parts.get(clock.part).map(|p| (p, layout.rate, clock.local)),
     )
 }
 pub fn run(
@@ -507,7 +430,7 @@ pub fn run(
     plan: &Value,
     before_publish: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
-    render_to(root, plan, false, before_publish)
+    render_to(root, plan, false, false, before_publish).map(|_| ())
 }
 pub fn local_clip(
     root: &Path,
@@ -518,16 +441,27 @@ pub fn local_clip(
         plan["clips"].as_array().is_some_and(|c| c.len() == 1),
         "本地每次只提交一条"
     );
-    render_to(root, plan, true, before_publish)
+    render_to(root, plan, true, false, before_publish).map(|_| ())
+}
+pub fn review_clip(
+    root: &Path,
+    meta: &Value,
+    clip: &Value,
+    out: &Path,
+) -> Result<Option<crate::domain::PortraitCheck>> {
+    let plan = serde_json::json!({"source":meta,"clips":[clip],"target":out.strip_prefix(root)?});
+    render_to(root, &plan, true, true, |_| Ok(()))
 }
 fn render_to(
     root: &Path,
     plan: &Value,
     flat: bool,
+    preview: bool,
     before_publish: impl FnOnce(&Path) -> Result<()>,
-) -> Result<()> {
+) -> Result<Option<crate::domain::PortraitCheck>> {
     let root = root.canonicalize()?;
     let meta = &plan["source"];
+    let speech = progression::speech(&root, meta)?;
     let path = root.join(meta["path"].as_str().context("缺少原片")?);
     if let Some(asset) = meta["design"]["cover_asset"].as_str() {
         ensure!(
@@ -542,7 +476,8 @@ fn render_to(
     );
     let parent = dest.parent().context("缺少导出目录")?;
     ensure!(
-        !dest.try_exists()? && parent.starts_with(root.join("Export")),
+        !dest.try_exists()?
+            && parent.starts_with(root.join(if preview { ".tmp" } else { "Export" })),
         "导出路径无效或已存在"
     );
     fs::create_dir_all(parent)?;
@@ -552,6 +487,7 @@ fn render_to(
     let data = probe(&path)?;
     let fonts = scene::fonts(&root)?;
     let radio = meta["radio"] == true;
+    let mut pinned = None;
     for (index, clip) in plan["clips"]
         .as_array()
         .context("缺少片段")?
@@ -562,7 +498,12 @@ fn render_to(
             .as_u64()
             .filter(|&n| n > 0)
             .unwrap_or(index as u64 + 1);
-        let title = clip["title"].as_str().context("缺少标题")?.trim();
+        crate::plan::check_titles(clip)?;
+        let title = clip["title"].as_str().context("缺少标题")?;
+        let full_title = crate::pipeline::cover_title(
+            meta["prefix"].as_str().context("缺少录制日期及成员")?,
+            clip,
+        )?;
         let folder = tmp.path().join(if flat {
             "clip".into()
         } else {
@@ -576,8 +517,9 @@ fn render_to(
             .iter()
             .try_fold(0, |base, p| crate::domain::extend(base, p.frames))
             .context("总帧数超出范围")?;
+        let levels = dynamics::measure_audio(&path, &parts, layout.rate)?;
         let peaks = if radio {
-            waveform(&path, &parts, fps)?
+            waveform(&path, &parts, layout.rate, &levels)?
         } else {
             vec![]
         };
@@ -593,6 +535,7 @@ fn render_to(
             fps,
         };
         let instant = cover_at(clip, radio, duration_ns(&data)?)?;
+        pinned = scene::verify_portrait(&ctx, &fonts)?;
         let poster = scene::paint(&ctx, &fonts, title)?;
         cover(
             &path,
@@ -603,21 +546,40 @@ fn render_to(
         )?;
         ctx.cover = false;
         let output = folder.join("视频.mp4");
-        let mut painter = scene::Painter::new(&ctx, &fonts)?;
-        stream(encoder(&path, &parts, &layout, &output)?, |input| {
-            let mut base = 0;
-            for (i, part) in parts.iter().enumerate() {
-                for local in 0..part.frames {
-                    let at = part.time(layout.rate, local)?;
-                    let frame = crate::domain::frame(base, part.frames, local)
-                        .context("片段帧号超出范围")?;
-                    input.write_all(painter.frame(&ctx, frame, i, at)?)?;
+        let mut painter = scene::Painter::new(&ctx, &fonts, &speech)?;
+        stream(
+            encoder(
+                &path,
+                &parts,
+                &layout,
+                EncoderTarget {
+                    file: &output,
+                    title: Some(&full_title),
+                },
+                &levels,
+            )?,
+            |input| {
+                let mut base = 0;
+                for (i, part) in parts.iter().enumerate() {
+                    for local in 0..part.frames {
+                        let at = part.time(layout.rate, local)?;
+                        let frame = crate::domain::frame(base, part.frames, local)
+                            .context("片段帧号超出范围")?;
+                        input.write_all(painter.frame(frame, i, at)?)?;
+                    }
+                    base = crate::domain::extend(base, part.frames).context("总帧数超出范围")?;
                 }
-                base = crate::domain::extend(base, part.frames).context("总帧数超出范围")?;
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         validate(&output, total, layout.rate)?;
+        ensure!(
+            crate::domain::headline::matches(
+                &crate::observe::fields(&probe(&output)?["format"]["tags"]),
+                full_title.as_bytes()
+            ),
+            "视频元数据与完整封面标题不符"
+        );
         for path in [&output, &folder.join("封面.jpg")] {
             let decode = ffmpeg()
                 .args(["-xerror", "-protocol_whitelist", "file", "-i"])
@@ -639,7 +601,7 @@ fn render_to(
     };
     before_publish(&staging)?;
     crate::ledger::publish_directory(&root, &staging, &dest)?;
-    Ok(())
+    Ok(pinned)
 }
 
 #[cfg(test)]
@@ -704,27 +666,116 @@ mod tests {
             video: Some([0, 0, 1920, 1080]),
             wide: true,
         };
-        let parts = parts_for(&json!({"parts":[[0,0.05]]}), 1_000_000_000, layout.rate)?;
-        assert_eq!(waveform(&source, &parts, layout.rate.fps())?, vec![0; 144]);
-        stream(encoder(&source, &parts, &layout, &output)?, |input| {
-            Ok(input.write_all(&vec![0; 1920 * 1080 * 4])?)
-        })?;
+        let parts = parts_for(
+            &json!({"parts":[[0,0.05]],"lines":[[0,1,"短句"]]}),
+            1_000_000_000,
+            layout.rate,
+        )?;
+        let poster = temp.path().join("selected.jpg");
+        still(
+            &source,
+            0.049,
+            &vec![0; 1920 * 1080 * 4],
+            layout.video,
+            &poster,
+            Some((&parts[0], layout.rate, 0)),
+        )?;
+        assert!(white(&poster)? < 25);
+        let levels = dynamics::measure_audio(&source, &parts, layout.rate)?;
+        // Both durations round to five frames. Only a full second of original
+        // audio can qualify for positive gain.
+        let tone = temp.path().join("quiet.wav");
+        crate::media::tone(&tone, 48_000)?;
+        for (duration, boost) in [(0.98, false), (1., true)] {
+            let selected = parts_for(&json!({"parts":[[0,duration]]}), 1_000_000_000, layout.rate)?;
+            let measured = dynamics::measure_audio(&tone, &selected, layout.rate)?;
+            assert_eq!(measured[0].filter().contains("volume="), boost);
+        }
+        assert_eq!(
+            waveform(&source, &parts, layout.rate, &levels)?,
+            vec![0; 144]
+        );
+        stream(
+            encoder(&source, &parts, &layout, &output, &levels)?,
+            |input| Ok(input.write_all(&vec![0; 1920 * 1080 * 4])?),
+        )?;
         validate(&output, 1, layout.rate)?;
         assert!(peak(&output)? <= 2 && white(&output)? < 10);
         Ok(())
     }
     #[test]
+    fn decoded_camera_blends_while_paper_stays_lit() -> Result<()> {
+        let dir = tempfile::tempdir_in(Path::new(crate::ROOT).join(".tmp"))?;
+        let source = dir.path().join("input.mkv");
+        let output = dir.path().join("mix.mp4");
+        let made = ffmpeg()
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=white:s=180x320:r=20:d=2,drawbox=c=gray:t=fill:enable='gte(t,1)'",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=mono:d=2",
+                "-c:v",
+                "ffv1",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&source)
+            .status()?;
+        ensure!(made.success());
+        let rate = Rate(20, 1);
+        let layout = Layout {
+            rate,
+            video: Some([0, 0, 608, 1080]),
+            wide: false,
+        };
+        let parts = parts_for(
+            &json!({"parts":[[0,0.6],[1,1.6],[0,0.6]]}),
+            2_000_000_000,
+            rate,
+        )?;
+        let levels = dynamics::measure_audio(&source, &parts, layout.rate)?;
+        stream(
+            encoder(&source, &parts, &layout, &output, &levels)?,
+            |input| {
+                let paper = [222, 222, 222, 255].repeat(1920 * 1080);
+                for _ in 0..36 {
+                    input.write_all(&paper)?
+                }
+                Ok(())
+            },
+        )?;
+        validate(&output, 36, rate)?;
+        let decoded = ffmpeg()
+            .arg("-i")
+            .arg(output)
+            .args(["-vf", "scale=96:54,format=gray", "-f", "rawvideo", "-"])
+            .output()?;
+        ensure!(decoded.status.success());
+        let frames = decoded.stdout.as_chunks::<{ 96 * 54 }>().0;
+        assert_eq!(frames.len(), 36);
+        let left: Vec<_> = frames.iter().map(|f| f[27 * 96 + 15]).collect();
+        assert!(left[9..=15].windows(2).all(|a| a[0] > a[1]));
+        assert!(left[21..=27].windows(2).all(|a| a[0] < a[1]));
+        assert!(left.iter().all(|&y| y >= 120));
+        for i in [12, 24] {
+            assert!((178..=204).contains(&left[i]));
+        }
+        assert!(frames.iter().all(|f| f[27 * 96 + 64].abs_diff(222) < 4));
+        Ok(())
+    }
+    #[test]
     fn fractional_clock_survives_concatenation() -> Result<()> {
-        assert_eq!(Rate(5, 1).frames(500_000_000)?, 2);
-        assert_eq!(Rate(5, 1).frames(700_000_000)?, 4);
-        assert_eq!(crate::domain::round_frames(usize::MAX, 2, 3), None);
         let layout = Layout {
             rate: Rate(73_031_500, 3_652_191),
             video: Some([0, 0, 608, 1080]),
             wide: false,
         };
         let parts = parts_for(
-            &json!({"parts":[[0,0.5],[1,1.7]]}),
+            &json!({"parts":[[0,0.5],[1,1.7]],"lines":[[1,2,"第二段"]]}),
             2_000_000_000,
             layout.rate,
         )?;
@@ -733,11 +784,12 @@ mod tests {
             &parts,
             &layout,
             Path::new("out.mp4"),
+            &[dynamics::Level::default(); 2],
         )?;
         let args: Vec<_> = cmd.get_args().map(|s| s.to_string_lossy()).collect();
         assert!(
             args.iter()
-                .any(|s| s.contains("concat=n=2:v=1:a=0,settb=3652191/73031500,setpts=N"))
+                .any(|s| s.contains("settb=3652191/73031500,setpts=N[mix0]"))
         );
         assert!(
             args.windows(2)
@@ -747,24 +799,6 @@ mod tests {
             args.windows(2)
                 .any(|a| a == ["-enc_time_base:v", "3652191:73031500"])
         );
-        Ok(())
-    }
-    #[test]
-    fn rotation_frame_rate_and_bounds() -> Result<()> {
-        for (turn, rect) in [(0, [0, 0, 1920, 900]), (90, [0, 0, 608, 1080])] {
-            let data = json!({"streams":[{"codec_type":"video","width":1920,"height":1080,
-                "avg_frame_rate":"30000/1001","side_data_list":[{"rotation":turn}]}]});
-            let src = layout(&data, false, &Value::Null)?;
-            assert_eq!(src.rate, Rate(30000, 1001));
-            assert_eq!(src.video, Some(rect));
-            assert_eq!(
-                layout(&data, false, &json!([100, 50, 1520, 840]))?.video,
-                Some([100, 50, 1520, 840])
-            );
-            assert!(layout(&data, false, &json!([100, 100, 1920, 1080])).is_err());
-            assert!(layout(&data, false, &json!([1, 0, 600, 1080])).is_err());
-        }
-        assert_eq!(layout(&Value::Null, true, &Value::Null)?.rate, Rate(20, 1));
         Ok(())
     }
 }

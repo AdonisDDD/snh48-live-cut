@@ -6,8 +6,20 @@ use std::future::Future;
 use std::time::Duration;
 use tokio::time::sleep;
 use tracing::info;
+#[path = "../../domain/mod.rs"]
+mod rules;
+use rules::chunks;
+mod domain {
+    pub use super::rules::{cookies, fields, headline, names, names::Screened, session};
+}
 pub mod client;
 pub mod error;
+#[path = "../../domain/nav.rs"]
+mod nav;
+#[path = "../../domain/observe.rs"]
+mod observe;
+#[path = "../../titles.rs"]
+pub mod titles;
 pub mod uploader;
 
 pub use uploader::bilibili;

@@ -1,6 +1,10 @@
 use super::*;
 #[path = "../../../../scripts/login.rs"]
 pub(crate) mod login_data;
+#[path = "../../../../scripts/domain/nav.rs"]
+mod nav;
+#[path = "sections.rs"]
+mod sections;
 use ledger::{exists, identity, safe};
 use rusqlite::{Connection, params};
 use std::{
@@ -50,14 +54,12 @@ pub fn available() -> Result<Vec<String>> {
     Ok(result)
 }
 fn fields(raw: &[u8]) -> Result<(String, String)> {
-    let data: Value =
-        serde_json::from_slice(raw).map_err(|_| anyhow::anyhow!("登录文件格式无效"))?;
+    let data = login_data::decode(raw).context("登录文件字段重复或格式无效")?;
     let (owner, session) = login_data::identity(&data).context("登录字段缺失、重复或无效")?;
     Ok((uid(owner)?.into(), session.into()))
 }
 fn read(p: &Path) -> Result<Vec<u8>> {
-    identity(p).context("登录文件无效，请在本机扫码")?;
-    Ok(fs::read(p)?)
+    file_io::read(p, u64::MAX).context("登录文件无效或不可读，请在本机扫码")
 }
 fn private() -> Result<PathBuf> {
     let dir = directory()?;
@@ -161,7 +163,7 @@ fn interactive(db: &Connection, root: &Path, manage: bool) -> Result<()> {
     }
 }
 // Send authentication via a private pipe, never argv. No redirects, retries or curlrc.
-pub fn api(url: &str, session: Option<&str>) -> Result<Value> {
+fn response(url: &str, session: Option<&str>) -> Result<(u16, Vec<u8>)> {
     let mut request = Command::new("curl")
         .args([
             "-q",
@@ -197,7 +199,12 @@ pub fn api(url: &str, session: Option<&str>) -> Result<Value> {
         out.status.success() && status == "200",
         "账号或稿件查询失败或访问受限，停止本轮"
     );
-    let mut v: Value = serde_json::from_str(body).map_err(|_| anyhow::anyhow!("平台响应异常"))?;
+    Ok((status.parse()?, body.as_bytes().to_vec()))
+}
+pub fn api(url: &str, session: Option<&str>) -> Result<Value> {
+    let (_, body) = response(url, session)?;
+    let mut v: Value =
+        serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("平台响应异常"))?;
     ensure!(
         v["code"] == 0 && v["data"].is_object(),
         "平台限制或登录失效，停止本轮查询"
@@ -205,55 +212,94 @@ pub fn api(url: &str, session: Option<&str>) -> Result<Value> {
     Ok(v["data"].take())
 }
 pub struct Session {
-    secret: String,
-    pub cookie: PathBuf,
-    pub login_digest: String,
-    dir: tempfile::TempDir,
+    pub(super) checked: domain::session::Checked<String>,
+    pub(super) owner: String,
+    frozen: Vec<u8>,
+}
+pub struct LoginCopy {
+    pub file: PathBuf,
+    _dir: tempfile::TempDir,
 }
 impl Session {
     pub fn open(owner: &str) -> Result<Self> {
         let raw = read(&path(owner)?)?;
         let (actual, secret) = fields(&raw)?;
         ensure!(actual == owner, "登录文件与账号不符");
-        let nav = api(
-            "https://api.bilibili.com/x/web-interface/nav",
-            Some(&secret),
-        )?;
-        ensure!(
-            nav["isLogin"] == true && number(&nav["mid"]) == owner,
-            "登录失效或实际 UID 不符"
-        );
-        let dir = tempfile::tempdir_in(directory()?)?;
-        let cookie = dir.path().join("cookies.json");
-        let mut out = fs::File::create_new(&cookie)?;
-        out.set_permissions(fs::Permissions::from_mode(0o600))?;
-        out.write_all(&raw)?;
-        Ok(Self {
+        let (http, body) = response(domain::session::endpoint(), Some(&secret))?;
+        let checked = domain::session::verify(
             secret,
-            login_digest: integrity::hash(&raw),
-            cookie,
-            dir,
+            owner.as_bytes(),
+            actual.as_bytes(),
+            nav::decode(http, &body),
+        )
+        .context("登录失效、身份不明或实际 UID 不符")?;
+        Ok(Self {
+            checked,
+            owner: owner.to_owned(),
+            frozen: raw,
         })
+    }
+    fn fresh(&self, root: &Path, role: domain::season::Role) -> Result<LoginCopy> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir_in(safe(root, ".tmp")?)?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        let file = dir.path().join(domain::season::filename(role));
+        let mut out = fs::File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&file)?;
+        out.write_all(&domain::season::isolate(&self.frozen))?;
+        out.sync_all()?;
+        Ok(LoginCopy { file, _dir: dir })
+    }
+    pub fn for_upload(&self, root: &Path) -> Result<LoginCopy> {
+        self.fresh(root, domain::season::Role::Upload)
+    }
+    pub fn login_digest(&self) -> String {
+        integrity::hash(&self.frozen)
+    }
+    pub fn intact(&self, login: &LoginCopy) -> bool {
+        read(&login.file).is_ok_and(|bytes| bytes == self.frozen)
     }
     pub fn query(&self, path: &str) -> Result<Value> {
         api(
             &format!("https://member.bilibili.com{path}"),
-            Some(&self.secret),
+            Some(self.checked.get()),
         )
     }
     pub fn season(&self, root: &Path, args: &[&str]) -> Result<Value> {
-        let add = args.first() == Some(&"add");
+        use domain::season::Role;
+        let add = match args {
+            ["list"] => false,
+            ["sections", sid] => {
+                uid(sid)?;
+                false
+            }
+            ["add", part, "--vid", bv] => {
+                uid(part)?;
+                audit::bv(bv)?;
+                true
+            }
+            _ => bail!("不支持的合集操作"),
+        };
+        // biliup may rewrite its --user-cookie even during a read. A fresh
+        // directory per invocation prevents any operation sharing that file.
+        let copy = self.fresh(root, if add { Role::Add } else { Role::Lookup })?;
+        let dir = copy._dir.path();
         let mut cmd = Command::new(ledger::tool(root, ".tools/biliup")?);
         cmd.arg("--user-cookie")
-            .arg(&self.cookie)
+            .arg(&copy.file)
             .arg("season")
             .args(args);
         if !add {
             cmd.arg("--json");
         }
-        let output = tempfile::tempfile_in(self.dir.path())?;
+        let output = tempfile::tempfile_in(dir)?;
         let mut child = cmd
-            .current_dir(self.dir.path())
+            .current_dir(dir)
+            .env("HOME", dir)
+            .env("TMPDIR", dir)
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
             .stderr(Stdio::null())
@@ -261,25 +307,45 @@ impl Session {
         let begin = std::time::Instant::now();
         loop {
             if let Some(status) = child.try_wait()? {
-                ensure!(status.success(), "合集操作未确认，请先核实，不要重复添加");
+                if !status.success() {
+                    return Err(SeasonFault::Exit.into());
+                }
                 break;
             }
             if begin.elapsed().as_secs() >= if add { 45 } else { 35 } {
                 let _ = child.kill();
                 let _ = child.wait();
-                bail!("合集操作超时，先对账")
+                return Err(SeasonFault::Timeout.into());
             }
             std::thread::sleep(std::time::Duration::from_millis(40));
         }
         if add {
             return Ok(Value::Null);
         }
-        use std::io::Seek;
+        use std::io::{Read, Seek};
         let mut output = output;
         output.rewind()?;
-        Ok(serde_json::from_reader(output)?)
+        let mut bytes = Vec::new();
+        output.read_to_end(&mut bytes)?;
+        sections::decode(&bytes).context("合集响应不完整或包含多项结果")
     }
 }
+
+// Keep only the failure class. A CLI diagnostic may contain account data.
+#[derive(Debug)]
+pub enum SeasonFault {
+    Exit,
+    Timeout,
+}
+impl std::fmt::Display for SeasonFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Exit => "合集命令退出失败，先核实结果，禁止重复添加",
+            Self::Timeout => "合集操作超时，先对账",
+        })
+    }
+}
+impl std::error::Error for SeasonFault {}
 pub fn binding(db: &Connection, member: i64) -> Result<String> {
     let owner: String = db
         .query_row(
@@ -314,7 +380,7 @@ pub fn run(db: &Connection, root: &Path, args: &[&str]) -> Result<()> {
             "已导入 UID {}",
             store(&read(&safe(&directory()?, "cookies.json")?)?, None)?
         ),
-        ["bind", member, owner] => {
+        ["bind", member, owner] | ["bind", member, owner, _] => {
             let member = member.parse::<i64>()?;
             ensure!(fields(&read(&path(owner)?)?)?.0 == *owner, "账号身份异常");
             ensure!(
@@ -325,7 +391,14 @@ pub fn run(db: &Connection, root: &Path, args: &[&str]) -> Result<()> {
                 )?,
                 "未找到成员"
             );
-            db.execute("INSERT INTO member_accounts VALUES(?,?) ON CONFLICT(member_id) DO UPDATE SET uid=excluded.uid",params![member,owner])?;
+            let tx = db.unchecked_transaction()?;
+            tx.execute("INSERT INTO member_accounts VALUES(?,?) ON CONFLICT(member_id) DO UPDATE SET uid=excluded.uid",params![member,owner])?;
+            if let Some(target) = args.get(3) {
+                audit::configure(&tx, root, member, target, None)?;
+            } else if let Some((target, names)) = profile::season_hint(&tx, member)? {
+                audit::configure(&tx, root, member, &target, Some(&names))?;
+            }
+            tx.commit()?;
             println!("成员 {member} 已绑定 UID {owner}，历史稿件保持原归属");
         }
         ["unbind", member] => {
@@ -344,7 +417,7 @@ pub fn run(db: &Connection, root: &Path, args: &[&str]) -> Result<()> {
             }
         }
         ["--help"] => println!(
-            "account list | login | import-legacy | check UID | recent UID | bind 成员ID UID | unbind 成员ID"
+            "account list | login | import-legacy | check UID | recent UID | bind 成员ID UID [合集ID/小节ID] | unbind 成员ID"
         ),
         _ => bail!("请用 account --help 查看账号命令"),
     }

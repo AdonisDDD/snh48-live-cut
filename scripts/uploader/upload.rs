@@ -2,15 +2,53 @@
 use biliup::client::StatelessClient;
 use biliup::uploader::{VideoFile, bilibili::Studio, credential, line::Probe};
 use clap::Parser;
+use domain::delivery;
 use futures::StreamExt;
 use std::path::PathBuf;
+#[path = "../domain/mod.rs"]
+mod domain;
+#[path = "../domain/handle.rs"]
+mod file_io;
 #[path = "../integrity.rs"]
 mod integrity;
 #[path = "../login.rs"]
 mod login_data;
-type VerifiedLogin = Result<credential::LoginInfo, Box<dyn std::error::Error>>;
+#[path = "../domain/observe.rs"]
+mod observe;
+#[path = "../domain/ticket.rs"]
+mod ticket;
+struct Claim {
+    info: credential::LoginInfo,
+    owner: Vec<u8>,
+}
+type ClaimedLogin = Result<Claim, Box<dyn std::error::Error>>;
 
-fn claim_permit(args: &Upload) -> VerifiedLogin {
+struct Worker<const STAGE: i64> {
+    db: rusqlite::Connection,
+    attempt: String,
+}
+impl<const STAGE: i64> Worker<STAGE> {
+    fn checkpoint<const NEXT: i64>(
+        self,
+        bv: Option<&str>,
+        aid: Option<&str>,
+    ) -> Result<Worker<NEXT>, Box<dyn std::error::Error>> {
+        let tx = self.db.unchecked_transaction()?;
+        ticket::advance(&tx, &self.attempt, STAGE, NEXT, bv, aid)?;
+        tx.commit()?;
+        Ok(Worker {
+            db: self.db,
+            attempt: self.attempt,
+        })
+    }
+}
+fn failure(code: &'static str) -> Box<dyn std::error::Error> {
+    eprintln!("IDOLCUT_FAILURE={code}");
+    code.into()
+}
+fn claim_permit(
+    args: &Upload,
+) -> Result<(Claim, Worker<{ delivery::CLAIMED }>), Box<dyn std::error::Error>> {
     use rusqlite::Connection;
     let attempt =
         std::env::var("IDOLCUT_ATTEMPT").map_err(|_| "仅允许从项目已锁定的发布入口提交")?;
@@ -27,51 +65,122 @@ fn claim_permit(args: &Upload) -> VerifiedLogin {
     }
     let db = Connection::open_with_flags(dbpath, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let raw_args: Vec<_> = std::env::args().skip(1).collect();
-    consume(&db, &attempt, args, &raw_args)
+    let login = consume(&db, &attempt, args, &raw_args)?;
+    Ok((login, Worker { db, attempt }))
 }
 fn consume(
     db: &rusqlite::Connection,
     attempt: &str,
     args: &Upload,
     raw_args: &[String],
-) -> VerifiedLogin {
-    use rusqlite::params;
+) -> ClaimedLogin {
     let tx = db.unchecked_transaction()?;
-    let (raw,expected,uid):(String,String,String)=tx.query_row("SELECT s.snapshot,u.request_hash,a.uid FROM uploader_permits u JOIN submission_attempts a USING(attempt) JOIN review_seals s USING(version) JOIN cut_progress c USING(version) JOIN member_accounts m ON m.member_id=c.member_id AND m.uid=a.uid WHERE u.attempt=? AND a.result='unknown' AND u.consumed=0 AND c.phase='submitting' AND s.uid=a.uid AND json_extract(s.snapshot,'$.binding_epoch')=coalesce((SELECT epoch FROM binding_epochs WHERE member_id=c.member_id),0) AND NOT EXISTS(SELECT 1 FROM posts p WHERE p.version=s.version)",[&attempt],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let query = domain::sql::claim(attempt);
+    let [seal, hash, user, member_key, live_key, version_key, binding] =
+        domain::sql::claim_columns();
+    let (raw, expected, uid, member, live, version, epoch): (
+        String,
+        String,
+        String,
+        i64,
+        String,
+        String,
+        i64,
+    ) = tx.query_one(query.sql, ticket::params(query.args), |r| {
+        Ok((
+            r.get(seal)?,
+            r.get(hash)?,
+            r.get(user)?,
+            r.get(member_key)?,
+            r.get(live_key)?,
+            r.get(version_key)?,
+            r.get(binding)?,
+        ))
+    })?;
     let v: serde_json::Value = serde_json::from_str(&raw)?;
     let flags = raw_args
         .get(3..raw_args.len().saturating_sub(1))
         .ok_or("缺少参数")?;
-    use std::os::unix::fs::MetadataExt;
+    let title = biliup::titles::argument(&args.studio.title).ok_or("无效投稿标题")?;
+    if [
+        "title_format",
+        "headline",
+        "title_prefix",
+        "watch",
+        "season_delay",
+    ]
+    .iter()
+    .any(|k| v.get(*k).is_some())
+    {
+        if !v["watch"].is_object()
+            || !domain::headline::locked(
+                v["title_format"].as_i64(),
+                v["title_prefix"].as_str().ok_or("缺少已审前缀")?,
+                v["headline"].as_str().ok_or("缺少已审封面标题")?,
+                &args.studio.title,
+            )
+        {
+            return Err("封面正文或原有前缀不符".into());
+        }
+        let target = v["target"].as_str().ok_or("缺少原去向")?;
+        if matches!(target, "standalone" | "awaiting-season") {
+            if v.get("season_delay").is_some() {
+                return Err("单投与入集计时冲突".into());
+            }
+        } else if !domain::season::timed(&observe::fields(&v), target.as_bytes()) {
+            return Err("入集目标或回查时间不符".into());
+        }
+    }
+    if !domain::headline::claim(
+        &observe::fields(&v),
+        args.studio.title.as_bytes(),
+        flags.first().ok_or("缺少标题参数")?,
+        v["args"][0].as_str().ok_or("缺少封存标题参数")?,
+        &title,
+    ) {
+        return Err("封存、参数与投稿标题不符".into());
+    }
     let path = args.user_cookie.as_ref().ok_or("缺少登录文件")?;
-    let meta = path.symlink_metadata()?;
-    if !meta.is_file() || meta.nlink() != 1 {
-        return Err("登录文件异常".into());
-    }
-    let bytes = std::fs::read(path)?;
-    let data: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let bytes = file_io::read(path, u64::MAX)?;
+    let data = login_data::decode(&bytes).ok_or("登录字段缺失、重复或无效")?;
     let (owner, _) = login_data::identity(&data).ok_or("登录字段无效")?;
-    if !args.submit
-        || owner != uid
-        || raw_args[0] != "--user-cookie"
-        || raw_args[2] != "--submit"
-        || login_data::request(flags, &integrity::hash(&bytes))? != expected
-        || v["uid"] != uid
-        || v["files"]["视频.mp4"] != integrity::digest(&args.video)?
-        || v["files"]["封面.jpg"] != integrity::digest(PathBuf::from(&args.studio.cover).as_path())?
-    {
-        return Err("复核参数或文件不符".into());
-    }
+    let snapshot = ticket::read(&tx, member, &live, &version)?;
+    let (next, owner) = domain::session::claim(
+        snapshot.state,
+        &observe::fields(&v),
+        &observe::fields(&v["files"]),
+        domain::protocol::Upload {
+            member,
+            live: live.as_bytes(),
+            version: version.as_bytes(),
+            epoch,
+            owner: uid.as_bytes(),
+            session: owner.as_bytes(),
+            submit: args.submit,
+            login_flag: &raw_args[0],
+            submit_flag: &raw_args[2],
+            approved: expected.as_bytes(),
+            request: login_data::request(flags, &integrity::hash(&bytes)).as_bytes(),
+            video: integrity::digest(&args.video)?.as_bytes(),
+            cover: integrity::digest(PathBuf::from(&args.studio.cover).as_path())?.as_bytes(),
+        },
+    )
+    .ok_or("复核参数或文件不符")?;
     let verified: credential::LoginInfo = serde_json::from_value(data)?;
-    if tx.execute(
-        "UPDATE uploader_permits SET consumed=1 WHERE attempt=? AND consumed=0",
-        params![attempt],
-    )? != 1
-    {
-        return Err("已提交".into());
-    }
+    snapshot.apply(next, ticket::Change::Consume { attempt })?;
+    ticket::advance(
+        &tx,
+        attempt,
+        delivery::ISSUED,
+        delivery::CLAIMED,
+        None,
+        None,
+    )?;
     tx.commit()?;
-    Ok(verified)
+    Ok(Claim {
+        info: verified,
+        owner,
+    })
 }
 
 #[derive(Parser)]
@@ -89,12 +198,19 @@ struct Upload {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args_os()
         .skip(1)
-        .eq([std::ffi::OsStr::new("--permit-version")])
+        .eq([std::ffi::OsStr::new("--posting-contract")])
     {
-        println!("upload-v2");
+        println!("{}", delivery::POSTING_CONTRACT);
         return Ok(());
     }
-    let args = Upload::parse();
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsStr::new("--permit-version")])
+    {
+        println!("{}", delivery::PROBE);
+        return Ok(());
+    }
+    let args = Upload::try_parse().map_err(|_| failure("invalid_request"))?;
     let mut args = args;
     let studio = &mut args.studio;
     if studio.is_only_self != Some(0)
@@ -105,6 +221,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("仅支持公开投稿，不支持「仅自己可见」或通过附加字段设置可见性".into());
     }
     let body = serde_json::to_value(&studio)?;
+    if biliup::titles::argument(&studio.title).is_none() {
+        return Err("标题缺失、非法、过长或含 K-pop 人名".into());
+    }
+    if studio
+        .extra_fields
+        .as_ref()
+        .is_some_and(|m| m.contains_key("title") || m.contains_key("videos"))
+    {
+        return Err("禁止用附加字段覆盖标题或分 P 并绕过 K-pop 人名检查".into());
+    }
     if body.get("tid_v2").is_some()
         || body.get("human2_type").is_some()
         || studio.tid != 137
@@ -123,19 +249,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("标签或声明未确认".into());
     }
-    let login = claim_permit(&args).map_err(|_| "未获有效的单次投稿授权")?;
+    let (login, worker) = claim_permit(&args).map_err(|_| failure("permit_rejected"))?;
     let mut studio = args.studio;
-    let cover = std::fs::read(&studio.cover)?;
-    let file = VideoFile::new(&args.video)?;
-    let bili = credential::bilibili_from_info(login, None).map_err(|_| "登录校验失败")?;
-    studio.cover = bili.cover_up(&cover).await.map_err(|_| "封面上传失败")?;
+    let cover = file_io::read(std::path::Path::new(&studio.cover), u64::MAX)
+        .map_err(|_| failure("media_unreadable"))?;
+    let file = VideoFile::new(&args.video).map_err(|_| failure("media_unreadable"))?;
+    let bili = credential::bilibili_from_info(login.info, None)
+        .map_err(|_| failure("login_invalid"))?
+        .verify(&login.owner)
+        .await
+        .map_err(|_| failure("identity_before_upload"))?;
+    let worker = worker
+        .checkpoint::<{ delivery::UPLOADING }>(None, None)
+        .map_err(|_| failure("stage_conflict"))?;
+    studio.cover = bili
+        .cover_up(&cover)
+        .await
+        .map_err(|_| failure("cover_upload_failed"))?;
     let client = StatelessClient::default();
     let line = Probe::probe(&client.client).await.unwrap_or_default();
     let parcel = line
         .pre_upload(&bili, file)
         .await
-        .map_err(|_| "视频预上传失败")?;
-    let video = parcel
+        .map_err(|_| failure("preupload_failed"))?;
+    let mut video = parcel
         .upload(client, 3, |stream| {
             stream.map(|chunk| {
                 let data = chunk?;
@@ -144,14 +281,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
         })
         .await
-        .map_err(|_| "视频上传失败")?;
+        .map_err(|_| failure("video_upload_failed"))?;
+    video.title = Some(studio.title.clone());
     studio.videos = vec![video];
-    let response = bili
-        .submit_by_web(&studio, None)
+    let worker = worker
+        .checkpoint::<{ delivery::UPLOADED }>(None, None)
+        .map_err(|_| failure("stage_conflict"))?;
+    let confirmed = bili
+        .confirm()
         .await
-        .map_err(|_| "提交未确认，请先核对创作中心，避免重复投稿")?;
-    println!("投稿成功 {}", response.data.unwrap_or_default());
-    Ok(())
+        .map_err(|_| failure("identity_before_submit"))?;
+    worker.submit(confirmed, &studio).await
+}
+impl Worker<{ delivery::UPLOADED }> {
+    // Both capabilities are consumed exactly once. A failed commit returns
+    // before the only request capable of creating a new archive.
+    async fn submit(
+        self,
+        confirmed: credential::Submission,
+        studio: &Studio,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let worker = self
+            .checkpoint::<{ delivery::SENDING }>(None, None)
+            .map_err(|_| failure("stage_conflict"))?;
+        let response = confirmed
+            .submit_by_web(studio)
+            .await
+            .map_err(|_| failure("submission_unconfirmed"))?;
+        let data = response.data.ok_or_else(|| failure("receipt_incomplete"))?;
+        let bv = data["bvid"]
+            .as_str()
+            .filter(|b| {
+                b.len() == 12 && b.starts_with("BV") && b.bytes().all(|c| c.is_ascii_alphanumeric())
+            })
+            .ok_or_else(|| failure("receipt_incomplete"))?;
+        let aid = data["aid"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| data["aid"].as_str().map(str::to_owned))
+            .filter(|a| domain::identifier(a.as_bytes()));
+        let stored = worker.checkpoint::<{ delivery::ACCEPTED }>(Some(bv), aid.as_deref());
+        // Only safe public identifiers cross stdout. Parent can recover the BV
+        // even when the local journal commit itself failed.
+        println!("投稿成功 {}", serde_json::json!({"bvid":bv,"aid":aid}));
+        stored.map_err(|_| failure("receipt_storage_failed"))?;
+        Ok(())
+    }
 }
 
 // Exercises the actual one-use gate without constructing a network client.
@@ -163,13 +338,15 @@ fn permit_requires_original_files_and_epoch() -> Result<(), Box<dyn std::error::
     let db = Connection::open_in_memory()?;
     db.execute_batch(
         "CREATE TABLE review_seals(version,uid,snapshot);
+        CREATE TABLE submission_delivery(attempt,stage,bvid,aid,reason);
+        INSERT INTO submission_delivery(attempt,stage) VALUES('a',0);
         CREATE TABLE uploader_permits(attempt,request_hash,consumed);
         CREATE TABLE submission_attempts(attempt,version,uid,result);
-        CREATE TABLE cut_progress(version,member_id,phase);
+        CREATE TABLE cut_progress(version,member_id,live_id,phase);
         CREATE TABLE member_accounts(member_id,uid);
         CREATE TABLE posts(version);
         CREATE TABLE binding_epochs(member_id,epoch);
-        INSERT INTO cut_progress VALUES('v',1,'submitting');
+        INSERT INTO cut_progress VALUES('v',1,'42','submitting');
         INSERT INTO submission_attempts VALUES('a','v','7','unknown');
         INSERT INTO member_accounts VALUES(1,'7');
         INSERT INTO binding_epochs VALUES(1,1);",
@@ -192,20 +369,39 @@ fn permit_requires_original_files_and_epoch() -> Result<(), Box<dyn std::error::
     ];
     let args =
         Upload::try_parse_from(std::iter::once("upload").chain(raw.iter().map(String::as_str)))?;
-    let data = json!({"binding_epoch":0,"uid":"7","files":{"视频.mp4":integrity::digest(&video)?,"封面.jpg":integrity::digest(&cover)?}});
+    let data = json!({"binding_epoch":0,"uid":"7","member_id":1,"live_id":"42","version":"v","files":{"视频.mp4":integrity::digest(&video)?,"封面.jpg":integrity::digest(&cover)?}});
     db.execute(
         "INSERT INTO review_seals VALUES('v','7',?)",
         params![data.to_string()],
     )?;
     db.execute(
         "INSERT INTO uploader_permits VALUES('a',?,0)",
-        params![login_data::request(
+        params![integrity::hash(&serde_json::to_vec(&(
+            "upload-v2",
             &raw[3..4],
-            &integrity::digest(&account)?
-        )?],
+            integrity::digest(&account)?
+        ))?)],
     )?;
     assert!(consume(&db, "a", &args, &raw).is_err());
     db.execute("UPDATE binding_epochs SET epoch=0", [])?;
+    // A damaged database may have lost the unique seal constraint.
+    db.execute("INSERT INTO review_seals SELECT * FROM review_seals", [])?;
+    assert!(consume(&db, "a", &args, &raw).is_err());
+    db.execute(
+        "DELETE FROM review_seals WHERE rowid=(SELECT max(rowid) FROM review_seals)",
+        [],
+    )?;
+    for (field, bad) in [
+        ("member_id", json!(2)),
+        ("live_id", json!("43")),
+        ("version", json!("old")),
+    ] {
+        let mut changed = data.clone();
+        changed[field] = bad;
+        db.execute("UPDATE review_seals SET snapshot=?", [changed.to_string()])?;
+        assert!(consume(&db, "a", &args, &raw).is_err());
+    }
+    db.execute("UPDATE review_seals SET snapshot=?", [data.to_string()])?;
     std::fs::write(&video, b"bad")?;
     assert!(consume(&db, "a", &args, &raw).is_err());
     std::fs::write(&video, b"one")?;
@@ -214,7 +410,6 @@ fn permit_requires_original_files_and_epoch() -> Result<(), Box<dyn std::error::
         .as_array_mut()
         .unwrap()
         .push(json!({"name":"DedeUserID","value":"8"}));
-    assert!(login_data::identity(&conflict).is_none());
     let mut changed = good.clone();
     changed["cookie_info"]["cookies"][1]["value"] = json!("other");
     for bad in [conflict, changed] {
@@ -224,7 +419,7 @@ fn permit_requires_original_files_and_epoch() -> Result<(), Box<dyn std::error::
     std::fs::write(&account, good.to_string())?;
     let approved = consume(&db, "a", &args, &raw)?;
     std::fs::write(&account, b"replaced")?;
-    assert_eq!(approved.cookie_info, good["cookie_info"]);
+    assert_eq!(approved.info.cookie_info, good["cookie_info"]);
     std::fs::write(&account, good.to_string())?;
     assert!(consume(&db, "a", &args, &raw).is_err());
     for f in [video, cover, account] {

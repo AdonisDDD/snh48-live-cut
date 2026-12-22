@@ -15,41 +15,6 @@ use std::{
 };
 
 const SAMPLES: usize = 288000;
-fn segment(samples: &[f32]) -> usize {
-    if samples.len() < SAMPLES {
-        return samples.len();
-    }
-    // Same blocked pairwise accumulation as the float32 reduction; sum 10 energies in f64.
-    let powers: Vec<_> = samples[160000..]
-        .as_chunks::<800>()
-        .0
-        .iter()
-        .map(|s| energy(s) / 800.)
-        .collect();
-    let scores = powers
-        .windows(10)
-        .map(|w| w.iter().map(|&e| e as f64).sum::<f64>().to_bits())
-        .collect::<Vec<_>>();
-    domain::split(domain::earliest_minimum(&scores).unwrap_or(0))
-}
-fn energy(s: &[f32]) -> f32 {
-    if s.len() > 128 {
-        let (a, b) = s.split_at(s.len() / 16 * 8);
-        return energy(a) + energy(b);
-    }
-    let mut lanes = [0f32; 8];
-    let (chunks, tail) = s.as_chunks::<8>();
-    for part in chunks {
-        for (v, x) in lanes.iter_mut().zip(part) {
-            *v += x * x
-        }
-    }
-    let [a, b, c, d, e, f, g, h] = lanes;
-    tail.iter()
-        .fold(((a + b) + (c + d)) + ((e + f) + (g + h)), |acc, x| {
-            acc + x * x
-        })
-}
 fn transcribe(
     mut input: impl Read,
     mut output: impl Write,
@@ -95,16 +60,15 @@ fn transcribe(
         if used == 0 {
             break;
         }
-        ensure!(used % 2 == 0, "音频样本截断");
+        let end = domain::pcm::segment(&bytes[..used]).context("音频样本截断或切分窗口异常")?;
         samples.clear();
         samples.extend(
-            bytes[..used]
+            bytes[..end * 2]
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|x| i16::from_le_bytes(*x) as f32 / 32768.),
+                .map(|x| domain::pcm::decode(x[0], x[1]) as f32 / 32768.),
         );
-        let end = segment(&samples);
         let (next, remaining) =
             domain::pcm_advance(start, end, used).context("音频时间或缓冲区异常")?;
         let pcm = integrity::hash(&bytes[..end * 2]);
@@ -225,12 +189,4 @@ fn main() -> Result<()> {
         receipt.sync_all()?;
     }
     Ok(())
-}
-#[test]
-fn silence_and_ties() {
-    assert_eq!(segment(&[0.; 42]), 42);
-    assert_eq!(segment(&vec![0.; SAMPLES]), 164000);
-    let mut v = vec![1.; SAMPLES];
-    v[280000..].fill(0.);
-    assert_eq!(segment(&v), 284000);
 }

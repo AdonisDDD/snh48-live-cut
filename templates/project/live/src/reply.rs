@@ -24,6 +24,7 @@ pub fn start(args: &[String]) {
                     | "register"
                     | "queue"
                     | "analyze"
+                    | "watch"
                     | "render"
                     | "export"
                     | "cut"

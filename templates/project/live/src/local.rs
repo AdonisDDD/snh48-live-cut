@@ -138,13 +138,18 @@ fn current(root: &Path, db: &Connection, m: &profile::Member, state: &Value) -> 
     let live = state["live_id"].as_str().context("缺少场次")?;
     let plan: Value =
         serde_json::from_slice(&fs::read(state["plan"].as_str().context("缺少方案路径")?)?)?;
-    let visual = pipeline::visual(root, db, m, live)?;
+    let mut visual = pipeline::visual(root, db, m, live)?;
+    visual["renderer"] = json!(domain::delivery::renderer(
+        true,
+        option_env!("IDOLCUT_SOURCES"),
+        None
+    ));
     let path: String = db.query_row(
         "SELECT source_path FROM recordings WHERE member_id=? AND live_id=?",
         params![m.id, live],
         |r| r.get(0),
     )?;
-    let source = recordings::verify_source(db, m.id, live.parse()?, &ledger::safe(root, path)?)?;
+    let source = ledger::digest(&ledger::safe(root, path)?)?;
     let scan = keywords::Scan::load(db, root, m.id, live)?;
     for row in state["items"].as_array().context("缺少条目")? {
         if row["status"] != "done" {
@@ -157,6 +162,16 @@ fn current(root: &Path, db: &Connection, m: &profile::Member, state: &Value) -> 
                 .context("序号错误")?,
         )?;
         let clip = &plan["clips"][n - 1];
+        watch::eligible(
+            ledger::Job {
+                db,
+                root,
+                member: m.id,
+                live,
+            },
+            std::slice::from_ref(clip),
+            false,
+        )?;
         let cast = guests::load(root, m, std::slice::from_ref(clip), n)?;
         let topics = if scan.enabled() {
             scan.check(clip, false)?.result
@@ -199,28 +214,36 @@ pub fn status(
         println!("已关闭本地任务，保留所有文件 {folder}");
         return Ok(());
     }
-    if state["closed"] == true {
-        ensure!(action == "status", "任务已关闭");
-    } else if let Err(error) = current(root, db, m, &state) {
-        for row in state["items"].as_array_mut().context("缺少条目")? {
-            if row["status"] == "done" {
-                row["reviewed"] = json!(false);
-            }
-        }
-        save(db, &state)?;
-        reply::put(
-            json!({"status":"needs_input","error":"stale_export","folder":folder,"next":"inspect_export"}),
-        );
-        return Err(error);
-    }
+    let closed = state["closed"] == true;
+    ensure!(!closed || action == "status", "任务已关闭");
+    let validation = if closed {
+        Ok(())
+    } else {
+        current(root, db, m, &state)
+    };
     summary(&mut state)?;
     match (action, args) {
         ("status", []) => {
+            for row in state["items"].as_array_mut().context("缺少条目")? {
+                let (reviewed, reusable) = domain::viewing::export_review(
+                    row["reviewed"] == true,
+                    closed,
+                    validation.is_ok() && row["status"] == "done",
+                );
+                row["historically_reviewed"] = json!(reviewed);
+                row["review_reusable"] = json!(reusable);
+            }
+            if validation.is_err() {
+                state["status"] = json!("needs_input");
+                state["error"] = json!("stale_export");
+                state["next"] = json!("inspect_export");
+            }
             println!("{}", serde_json::to_string_pretty(&state)?);
             reply::put(state);
             Ok(())
         }
         ("review", [n]) => {
+            validation?;
             let no = n.parse::<usize>()?;
             let row = state["items"]
                 .as_array_mut()
@@ -235,6 +258,28 @@ pub fn status(
         _ => bail!("export status 目录 或 export review 目录 序号"),
     }
 }
+pub(super) fn check_supplement(
+    db: &Connection,
+    member: i64,
+    live: &str,
+    clips: &[Value],
+) -> Result<()> {
+    use domain::signature::{self, Supplement};
+    let result = signature::supplement(
+        db,
+        member,
+        live,
+        clips,
+        |db, p, col| Ok(db.query_row(p.sql, ticket::params(p.args), |row| row.get(col))?),
+        plan::signature,
+    )?;
+    match result {
+        Supplement::Unavailable => bail!("仅限已完成且无待剪进度的场次补剪"),
+        Supplement::Duplicate => bail!("补剪方案重复已投稿候选"),
+        Supplement::Allowed => Ok(()),
+    }
+}
+
 pub fn run(
     root: &Path,
     db: &Connection,
@@ -246,17 +291,21 @@ pub fn run(
     let live = plan["live_id"].as_str().context("缺少直播 ID")?;
     let id = live.parse::<i64>()?;
     ensure!(
-        live == id.to_string() && plan["member_id"] == m.id.to_string(),
+        live == id.to_string() && plan::belongs_to(&plan, m.id),
         "成员或直播 ID 不匹配"
     );
-    control::can_export(db, m.id, id)?;
-    let mut src = pipeline::source(root, db, m, id, false)?;
-    let radio = src["radio"] == true;
-    profile::import_legacy(root, &members::local(root)?, db)?;
-    let visual = pipeline::visual(root, db, m, live)?;
-    src.as_object_mut()
-        .unwrap()
-        .extend(visual.as_object().unwrap().clone());
+    let supplement = args.first().is_some_and(|s| s == "--supplement");
+    if supplement {
+        check_supplement(
+            db,
+            m.id,
+            live,
+            plan["clips"].as_array().context("缺少切片")?,
+        )?;
+    } else {
+        control::can_export(db, m.id, id)?;
+    }
+    let args = &args[usize::from(supplement)..];
     let all = plan["clips"]
         .as_array()
         .filter(|a| !a.is_empty())
@@ -272,6 +321,33 @@ pub fn run(
         _ => bail!("可选 --clip 序号"),
     };
     plan::validate(clips)?;
+    let job = ledger::Job {
+        db,
+        root,
+        member: m.id,
+        live,
+    };
+    if supplement {
+        watch::supplement(job, clips)?
+    } else {
+        watch::require(job, clips)?
+    }
+    let mut src = pipeline::checked_source(root, db, m, id, false, supplement)?;
+    keywords::activate(db, m.id, live)?;
+    let radio = src["radio"] == true;
+    profile::import_legacy(root, &members::local(root)?, db)?;
+    let mut visual = pipeline::visual(root, db, m, live)?;
+    visual["renderer"] = json!(domain::delivery::renderer(
+        true,
+        option_env!("IDOLCUT_SOURCES"),
+        None
+    ));
+    src.as_object_mut()
+        .unwrap()
+        .extend(visual.as_object().unwrap().clone());
+    for clip in clips {
+        pipeline::title(&visual, clip)?;
+    }
     render::preflight(
         &ledger::safe(root, src["path"].as_str().unwrap())?,
         radio,
@@ -318,7 +394,7 @@ pub fn run(
         let folder = format!("Export/{}/{id}-{}", m.id, Uuid::new_v4());
         let items=clips.iter().enumerate().map(|(i,c)|{
             let n=first+i;
-            json!({"ordinal":n,"dir":format!("{n:02}-{}",c["title"].as_str().unwrap()),"cover_at":c["cover_at"],"parts":c["parts"],"status":"waiting","reviewed":false})
+            json!({"ordinal":n,"dir":format!("{n:02}-{}",c["title"].as_str().unwrap()),"watch":c["watch"],"headline":c["art"]["headline"],"cover_at":c["cover_at"],"parts":c["parts"],"status":"waiting","reviewed":false})
         }).collect::<Vec<_>>();
         let state = json!({"folder":folder,"base":base,"plan_hash":integrity::hash(&serde_json::to_vec(&plan)?),"revision":revision,"live_id":live,"items":items,"plan":file,"scope":args});
         db.execute(

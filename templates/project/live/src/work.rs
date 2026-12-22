@@ -3,50 +3,19 @@ use profile::Member;
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub fn migrate(db: &Connection) -> Result<()> {
-    let tx = db.unchecked_transaction()?;
-    let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    ensure!(
-        domain::readable_schema(version),
-        "不支持的数据库版本，保留现状"
-    );
-    if !tx.query_row(
-        "SELECT count(*) FROM pragma_table_info('recordings') WHERE name='edit_status'",
-        [],
-        |r| r.get::<_, bool>(0),
-    )? {
-        tx.execute_batch(
-            "ALTER TABLE recordings ADD COLUMN edit_status TEXT NOT NULL DEFAULT 'pending'
- CHECK(edit_status IN ('pending','review','editing','done','skipped','failed'));
- ALTER TABLE recordings ADD COLUMN edited_at TEXT;
- ALTER TABLE recordings ADD COLUMN output_dir TEXT;
- CREATE INDEX member_work ON recordings(member_id,edit_status);",
-        )?;
-    }
-    if tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('recordings') WHERE name='file_hash')",
-        [],
-        |r| r.get::<_, bool>(0),
-    )? {
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS legacy_recording_identity(live_id TEXT PRIMARY KEY,file_hash TEXT,size_bytes INTEGER,mtime_ns INTEGER);
-            INSERT INTO legacy_recording_identity SELECT live_id,file_hash,size_bytes,mtime_ns FROM recordings;
-            DROP INDEX IF EXISTS recording_hash;
-            ALTER TABLE recordings DROP COLUMN file_hash;
-            ALTER TABLE recordings DROP COLUMN size_bytes;
-            ALTER TABLE recordings DROP COLUMN mtime_ns;",
-        )?;
-    }
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS manual_sources(
-        live_id TEXT PRIMARY KEY REFERENCES recordings(live_id), filename TEXT NOT NULL
-    );",
-    )?;
-    cut::migrate(&tx)?;
-    if version != 2 {
-        tx.pragma_update(None, "user_version", 2)?;
-    }
-    tx.commit()?;
-    Ok(())
+    use domain::migration::{self, Step};
+    migration::migrate(
+        db,
+        |db| Ok(db.unchecked_transaction()?),
+        |tx, sql, column| Ok(tx.query_row(sql, [], |r| r.get(column))?),
+        || anyhow::anyhow!("不支持的数据库版本，保留现状"),
+        |tx, sql, column| Ok(tx.query_row(sql, [], |r| r.get::<_, bool>(column))?),
+        |tx, step| match step {
+            Step::Sql(sql) => Ok(tx.execute_batch(sql)?),
+            Step::Ledger => cut::migrate(tx),
+        },
+        |tx| Ok(tx.commit()?),
+    )
 }
 
 fn register(
@@ -68,7 +37,7 @@ fn register(
     let start =
         DateTime::parse_from_rfc3339(date)?.with_timezone(&FixedOffset::east_opt(28800).unwrap());
     ensure!(id > 0 && m.id > 0, "需要有效的直播 ID 和成员 ID");
-    let key = id.to_string();
+    let key = domain::graph::integer(id);
     let tx = db.unchecked_transaction()?;
     ensure!(!cut::active(&tx, m.id, id)?, "逐条任务进行中，不能替换原片");
     let owner: Option<Option<i64>> = tx
@@ -240,23 +209,29 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
     }
     if let [cmd, id, action] = args
         && cmd == "cut"
-        && matches!(action.as_str(), "revise" | "publish" | "skip")
+        && matches!(action.as_str(), "revise" | "publish" | "retry" | "skip")
     {
         reply::put(
             json!({"live_id":id,"status":"needs_input","required":["version"],"next":"queue"}),
         );
         bail!("请提供当前版本号");
     }
-    let db = recordings::open(root)?;
+    let analyzing = args.first().is_some_and(|c| c == "analyze");
+    let db = if analyzing {
+        watch::open(root)?
+    } else {
+        recordings::open(root)?
+    };
     let m = match args {
         [cmd, key, flag, ..] if cmd == "color" && flag == "--name" => profile::resolve(root, key)?,
         [cmd, key] if cmd == "member" || cmd == "color" => profile::resolve(root, key)?,
         [cmd, key] if cmd == "use" => profile::resolve(root, key)?,
         _ => profile::current(root)?,
     };
-    reply::put(
-        json!({"member_id":m.id.to_string(),"name":m.name,"team":m.team,"group":m.group,"mode":profile::mode(&db,m.id)?}),
-    );
+    reply::put(json!({"member_id":m.id.to_string(),"name":m.name,"team":m.team,"group":m.group}));
+    if !analyzing {
+        reply::put(json!({"mode":profile::mode(&db,m.id)?}));
+    }
     match args {
         [cmd, _] if cmd == "use" => {
             ensure!(domain::update_host(m.id, None, true), "成员 ID 无效");
@@ -326,12 +301,14 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
             return pipeline::render(root, &db, &m, &rev.path);
         }
         [cmd, id, action, version, flag]
-            if cmd == "cut" && action == "publish" && flag == "--advance" =>
+            if cmd == "cut"
+                && matches!(action.as_str(), "publish" | "retry")
+                && flag == "--advance" =>
         {
             let p = cut::get(&db, m.id, id.parse()?)?.context("无待复核版本")?;
             ensure!(
-                p.phase == "review" && p.version() == version,
-                "待复核版本不匹配"
+                domain::delivery::command(action, &p.phase) && p.version() == version,
+                "版本或投稿阶段不匹配"
             );
             cut::submit(root, &db, m.id, id.parse()?, &p, true, None)?;
             return profile::publish(root, &m, &db);
@@ -389,21 +366,20 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
             };
             return pipeline::analyze(root, &db, &m, number);
         }
+        [cmd, path, flags @ ..]
+            if cmd == "workflow" && (flags.is_empty() || flags == ["--publish-all"]) =>
+        {
+            let target = audit::default_target(&db, m.id)?;
+            return pipeline::workflow(root, &db, &m, path, &target, flags);
+        }
         [cmd, path, target, flags @ ..]
             if cmd == "workflow"
                 && (flags.is_empty()
                     || flags == ["--publish-all"]
-                    || flags == ["--publish-all", "--reauthorize"]) =>
+                    || flags == ["--publish-all", "--reauthorize"]
+                    || matches!(flags,[a,b,_] if a=="--publish-all" && b=="--resume-version")) =>
         {
-            return pipeline::workflow(
-                root,
-                &db,
-                &m,
-                path,
-                target,
-                !flags.is_empty(),
-                flags.len() == 2,
-            );
+            return pipeline::workflow(root, &db, &m, path, target, flags);
         }
         [cmd, flag, path, rest @ ..] if cmd == "export" && flag == "--local-only" => {
             return local::run(root, &db, &m, path, rest);
@@ -415,16 +391,14 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
         }
         [cmd, flag, path] if cmd == "render" && flag == "--next" => {
             if path.parse::<i64>().is_ok() {
-                let file = ledger::Job {
+                let job = ledger::Job {
                     db: &db,
                     root,
                     member: m.id,
                     live: path,
-                }
-                .batch()?
-                .plan
-                .context("缺少方案")?;
-                return pipeline::render(root, &db, &m, &file);
+                };
+                let (_, mut plan) = plan::saved(job)?;
+                return pipeline::render_plan(root, &db, &m, &mut plan, None).map(|_| ());
             }
             return pipeline::render(root, &db, &m, path);
         }
@@ -540,27 +514,11 @@ mod tests {
         );
         profile::publish(&root, &b, &db)?;
         assert_eq!(profile::current(&root)?.id, 2);
-        let src = root.join("Source/a.mp4");
-        ensure!(
-            Command::new("ffmpeg")
-                .args([
-                    "-nostdin",
-                    "-n",
-                    "-v",
-                    "error",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "sine=duration=0.2"
-                ])
-                .arg(&src)
-                .status()?
-                .success(),
-            "fixture"
-        );
+        let src = root.join("Source/a.wav");
+        media::tone(&src, 9_600)?;
         let date = "2026-01-01T00:00:00+08:00";
-        register(&root, &db, &a, 42, "a.mp4", ("电台", date), false)?;
-        assert!(register(&root, &db, &a, 42, "a.mp4", ("视频", date), false).is_err());
+        register(&root, &db, &a, 42, "a.wav", ("电台", date), false)?;
+        assert!(register(&root, &db, &a, 42, "a.wav", ("视频", date), false).is_err());
         assert_eq!(
             db.query_row("SELECT kind FROM recordings", [], |r| r.get::<_, String>(0))?,
             "电台"
@@ -581,11 +539,11 @@ mod tests {
             "UPDATE recordings SET edit_status='done' WHERE member_id=? AND live_id=?",
             params![a.id, id.to_string()],
         )?;
-        fs::rename(&src, root.join("Source/b.mp4"))?;
-        register(&root, &db, &a, 42, "b.mp4", ("电台", date), false)?;
-        assert!(register(&root, &db, &b, 42, "b.mp4", ("电台", date), false).is_err());
+        fs::rename(&src, root.join("Source/b.wav"))?;
+        register(&root, &db, &a, 42, "b.wav", ("电台", date), false)?;
+        assert!(register(&root, &db, &b, 42, "b.wav", ("电台", date), false).is_err());
         assert!(job("review").is_err());
-        assert_eq!(db.query_row("SELECT count(*) FROM recordings WHERE edit_status='done' AND source_path='Source/b.mp4'",[],|r|r.get::<_,i64>(0))?,1);
+        assert_eq!(db.query_row("SELECT count(*) FROM recordings WHERE edit_status='done' AND source_path='Source/b.wav'",[],|r|r.get::<_,i64>(0))?,1);
         assert!(job("reset").is_err());
         change(&db, &root, &a, id, "reset", Some("用户明确要求重剪"))?;
         assert_eq!(

@@ -1,13 +1,10 @@
 // Adapted from biliup v1.3.8. Copyright (c) 2019 ForgQi. See uploader/LICENSE (MIT).
 use crate::{ReqwestClientBuilderExt, retry};
-use rand::Rng;
 use reqwest::header::HeaderMap;
 use reqwest::{Response, header};
-use reqwest_cookie_store::CookieStoreMutex;
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
 use reqwest_retry::RetryTransientMiddleware;
 use reqwest_retry::policies::ExponentialBackoff;
-use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -57,57 +54,8 @@ impl StatelessClient {
     }
 }
 
-#[derive(Debug)]
-pub struct StatefulClient {
-    pub client: reqwest::Client,
-    pub cookie_store: Arc<CookieStoreMutex>,
-    pub buvid: String,
-}
-
-impl StatefulClient {
-    pub fn new(headers: HeaderMap, proxy: Option<&str>) -> Self {
-        let cookie_store = reqwest_cookie_store::CookieStore::default();
-        let cookie_store = CookieStoreMutex::new(cookie_store);
-        let cookie_store = Arc::new(cookie_store);
-        StatefulClient {
-            client: reqwest::Client::proxy_builder(proxy)
-                .cookie_provider(std::sync::Arc::clone(&cookie_store))
-                .user_agent(
-                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/63.0.3239.108",
-                )
-                .default_headers(headers)
-                .connect_timeout(Duration::from_secs(60))
-                // .timeout(Duration::new(60, 0))
-                .build()
-                .unwrap(),
-            cookie_store,
-            buvid: generate_buvid(),
-        }
-    }
-}
-
 impl Default for StatelessClient {
     fn default() -> Self {
         Self::new(header::HeaderMap::new(), None)
     }
-}
-
-// ref: https://github.com/SocialSisterYi/bilibili-API-collect
-fn generate_buvid() -> String {
-    let mut rng = rand::thread_rng();
-
-    let dummy_md5 = (0..32).map(|_| rng.gen_range(0..0xf)).collect::<Vec<u8>>();
-    let prefix = [2, 12, 22].map(|i| dummy_md5[i]);
-
-    let hash_string = [prefix.as_slice(), dummy_md5.as_slice()]
-        .map(|array| {
-            array
-                .iter()
-                .map(|n| format!("{n:X}"))
-                .collect::<Vec<_>>()
-                .join("")
-        })
-        .join("");
-
-    format!("Y{hash_string}")
 }

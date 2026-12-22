@@ -38,57 +38,185 @@ impl serde_json::ser::Formatter for Canonical {
     }
 }
 pub(crate) fn signature(clip: &Value) -> Result<String> {
-    let mut data = clip.as_object().context("候选须为对象")?.clone();
-    data.remove("clip_id");
+    let input = clip
+        .as_object()
+        .context("候选须为对象")?
+        .iter()
+        .map(|(key, v)| (key.as_str(), v))
+        .collect::<Vec<_>>();
+    Ok(domain::signature::sign(
+        &input,
+        canonical_bytes,
+        crate::integrity::hash,
+    )?)
+}
+fn canonical_bytes(rows: &[domain::signature::Field<'_, Value>]) -> serde_json::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    serde::Serialize::serialize(
-        &data,
+    serde::Serializer::collect_map(
         &mut serde_json::Serializer::with_formatter(&mut bytes, Canonical),
+        rows.iter().copied(),
     )?;
-    Ok(crate::integrity::hash(&bytes))
+    Ok(bytes)
 }
 
-// Numeric JSON lexemes are preserved by arbitrary_precision. Accept exact
-// nanoseconds, including exponent notation. Never round across a cut boundary.
-pub fn nanos(v: &Value) -> Result<i64> {
-    let text = v.as_number().context("时间须是非负秒数")?.as_str();
-    ensure!(text.len() <= 128 && !text.starts_with('-'), "时间超出范围");
-    let (mantissa, exponent) = if let Some((a, b)) = text.split_once(['e', 'E']) {
-        (a, b.parse::<i32>()?)
-    } else {
-        (text, 0)
-    };
-    ensure!((-128..=128).contains(&exponent), "时间指数超限");
-    let (whole, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let digits = format!("{whole}{frac}");
-    let scale = 9 + exponent - frac.len() as i32;
-    let trim = if scale < 0 { (-scale) as usize } else { 0 };
-    let n = digits.len().saturating_sub(trim);
-    ensure!(
-        digits[n..].bytes().all(|b| b == b'0'),
-        "时间精度不能细于纳秒"
-    );
-    let mut normalized = digits.into_bytes();
-    normalized.truncate(n);
-    if normalized.is_empty() {
-        normalized.push(b'0');
+// arbitrary_precision preserves decimal digits. Serde normalizes E to e
+// and supplies '+' for an unsigned exponent. No source clock uses f64.
+pub(crate) fn node(v: &Value) -> domain::tree::Node<'_> {
+    project(v, str::as_bytes)
+}
+pub(crate) fn project<'a, T>(
+    v: &'a Value,
+    text: impl Fn(&'a str) -> T + Copy,
+) -> domain::tree::Node<'a, T> {
+    use domain::tree::Node;
+    match v {
+        Value::Null => Node::Null,
+        Value::Bool(b) => Node::Flag(*b),
+        Value::Number(n) => Node::Num(n.as_str().as_bytes()),
+        Value::String(s) => Node::Text(text(s)),
+        Value::Array(a) => Node::Array(a.iter().map(|v| project(v, text)).collect()),
+        Value::Object(o) => Node::Object(
+            o.iter()
+                .map(|(k, v)| (k.as_str(), project(v, text)))
+                .collect(),
+        ),
     }
-    normalized.resize(normalized.len() + scale.max(0) as usize, b'0');
-    domain::decimal(&normalized).context("时间溢出")
+}
+pub fn nanos(v: &Value) -> Result<i64> {
+    domain::json::timestamp(&node(v)).context("时间须为非负秒数，不能溢出或精度细于纳秒")
 }
 pub fn range(pair: &Value, limit: i64) -> Result<(i64, i64)> {
-    ensure!(
-        pair.as_array().is_some_and(|p| p.len() == 2),
-        "每段须为 [起点秒数, 终点秒数]"
-    );
-    let (a, b) = (nanos(&pair[0])?, nanos(&pair[1])?);
-    ensure!(domain::valid(a, b, limit), "剪点超出原片或不足 0.05 秒");
-    Ok((a, b))
+    pair.as_array().context("剪点须为数组")?;
+    domain::json::range(&node(pair), limit)
+        .context("每段须为 [起点秒数, 终点秒数]，精确到纳秒且不得超出原片或不足 0.05 秒")
 }
 pub fn valid(pair: &Value) -> Result<()> {
     range(pair, i64::MAX).map(|_| ())
 }
+fn plan_keys(plan: &Value) -> domain::PlanKeys<'_> {
+    domain::fields::plan(&observe::fields(plan))
+}
+pub fn belongs_to(plan: &Value, member: i64) -> bool {
+    domain::fields::belongs(&observe::fields(plan), member)
+}
+pub fn check_saved(job: Job, batch: &Batch, plan: &Value) -> Result<()> {
+    ensure!(
+        domain::fields::saved(
+            &observe::fields(plan),
+            job.member,
+            job.live.as_bytes(),
+            batch.revision,
+        ),
+        "保存方案的成员、场次或修订号不符"
+    );
+    Ok(())
+}
+
+pub fn saved(job: Job) -> Result<(Batch, Value)> {
+    let batch = job.batch()?;
+    let path = safe(job.root, batch.plan.as_deref().context("尚无保存的方案")?)?;
+    let data: Value = serde_json::from_slice(&fs::read(path)?)?;
+    check_saved(job, &batch, &data)?;
+    Ok((batch, data))
+}
+
+pub fn input(root: &Path, db: &Connection, member: i64, input: &str) -> Result<Value> {
+    if input.parse::<i64>().is_ok() {
+        return Ok(saved(Job {
+            root,
+            db,
+            member,
+            live: input,
+        })?
+        .1);
+    }
+    let data: Value = serde_json::from_slice(&fs::read(input)?)?;
+    ensure!(belongs_to(&data, member), "方案归属错误");
+    Ok(data)
+}
+
+pub fn work_window(
+    job: Job,
+    ordinal: usize,
+    clips: &[Value],
+) -> Result<(std::ops::Range<usize>, bool)> {
+    let repair = exists(
+        job.db,
+        "SELECT 1 FROM rejection_decisions d JOIN candidates c ON c.clip_id=d.replacement
+         JOIN batch_jobs j USING(batch,member_id,live_id)
+         WHERE j.closed=0 AND c.member_id=? AND c.live_id=? AND c.position=?",
+        params![job.member, job.live, ordinal],
+    )?;
+    let (lo, hi) =
+        domain::work_bounds(ordinal, clips.len(), repair).context("已处理前缀或返修位置不完整")?;
+    check_remaining(&clips[..hi], lo)?;
+    Ok((lo..hi, repair))
+}
+pub fn title_field(field: &str, text: &str) -> Result<()> {
+    if titles::forbidden(text) {
+        return denied_title(field);
+    }
+    Ok(())
+}
+pub(crate) fn denied_title(field: &str) -> Result<()> {
+    reply::put(json!({"error":"kpop_name_in_title","field":field,"next":"revise_title"}));
+    bail!("{field} {}", titles::MESSAGE);
+}
+
+// The original dialogue is intentionally not part of the title policy.
+pub fn check_titles(c: &Value) -> Result<()> {
+    title_field("title", c["title"].as_str().context("候选缺少标题")?)?;
+    for (field, value) in [
+        ("art.headline", &c["art"]["headline"]),
+        ("art.topic", &c["art"]["topic"]),
+    ] {
+        if !value.is_null() {
+            title_field(
+                field,
+                value
+                    .as_str()
+                    .with_context(|| format!("{field} 须为文字"))?,
+            )?;
+        }
+    }
+    if c.get("watch").is_some() {
+        headline(c)?;
+    }
+    crate::render::validate_chapters(c)
+}
+
+// One cover field. An old directory label may only be displayed when
+// reconstructing a legacy preview which never had a separate headline.
+pub fn headline(c: &Value) -> Result<&str> {
+    let display = c["art"]["headline"]
+        .as_str()
+        .context("缺少 art.headline 封面主标题")?;
+    let copy = domain::headline::plain(display);
+    ensure!(
+        domain::headline::legal_text(&copy)
+            && display.split('\n').all(|line| !line.trim().is_empty()),
+        "封面主标题无效，检查空行、首尾空白、控制字符和长度"
+    );
+    title_field("art.headline", &copy)?;
+    Ok(display)
+}
+
+pub fn check_remaining(clips: &[Value], completed: usize) -> Result<()> {
+    for (i, c) in clips.iter().enumerate().skip(completed) {
+        if let Err(e) = check_titles(c) {
+            reply::put(json!({"ordinal":i+1}));
+            return Err(e.context(format!("第 {} 条", i + 1)));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate(clips: &[Value]) -> Result<()> {
+    structure(clips)?;
+    check_remaining(clips, 0)
+}
+
+pub(super) fn structure(clips: &[Value]) -> Result<()> {
     let mut titles = HashSet::new();
     for (i, clip) in clips.iter().enumerate() {
         let title = component(clip["title"].as_str().context("候选缺少标题")?)?;
@@ -175,6 +303,37 @@ pub fn prepare(
     tx.commit()?;
     Ok(rev)
 }
+// Called in the caller's transaction. Only append to the verified, frozen prefix.
+pub(super) fn supplement(job: Job, extra: &Value) -> Result<Revision> {
+    let Job {
+        db, member, live, ..
+    } = job;
+    ensure!(
+        !db.is_autocommit() && domain::plan_scope(plan_keys(extra), member, live.as_bytes()),
+        "补剪范围不符"
+    );
+    let clips = extra["clips"].as_array().context("缺少补剪候选")?;
+    ensure!(
+        clips.len() == 1 && clips[0].get("clip_id").is_none(),
+        "只能追加一条新候选"
+    );
+    local::check_supplement(db, member, live, clips)?;
+    watch::supplement(job, clips)?;
+    let (batch, mut full) = saved(job)?;
+    let old = full["clips"].as_array_mut().context("缺少原方案")?;
+    let (count,posted):(usize,usize)=db.query_row(
+        "SELECT count(*),count(CASE WHEN state='posted' THEN 1 END) FROM candidates WHERE batch=? AND member_id=? AND live_id=? AND position IS NOT NULL",
+        params![batch.id,member,live],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    ensure!(
+        count == old.len() && posted > 0 && old.iter().all(|c| c["parts"] != clips[0]["parts"]),
+        "原方案不完整或剪点重复"
+    );
+    old.push(clips[0].clone());
+    ensure!(db.execute("UPDATE recordings SET edit_status='editing',edited_at=NULL WHERE member_id=? AND live_id=? AND edit_status='done' AND output_dir IS NOT NULL AND status='downloaded'",params![member,live])?==1,"原场次进度变化");
+    db.execute("INSERT INTO cut_progress(member_id,live_id,total,ordinal,published,phase,version) VALUES(?,?,?,?,?,'ready',?)",params![member,live,count+1,count+1,posted,Uuid::new_v4().to_string()])?;
+    update(job, &mut full, true)
+}
+
 fn update(job: Job, plan: &mut Value, amend: bool) -> Result<Revision> {
     let Job {
         db,
@@ -183,7 +342,7 @@ fn update(job: Job, plan: &mut Value, amend: bool) -> Result<Revision> {
         live,
     } = job;
     ensure!(
-        plan["member_id"].as_str() == Some(member.to_string().as_str()) && plan["live_id"] == live,
+        domain::plan_scope(plan_keys(plan), member, live.as_bytes()),
         "方案的成员或场次不符"
     );
     let submitted = plan
@@ -194,12 +353,28 @@ fn update(job: Job, plan: &mut Value, amend: bool) -> Result<Revision> {
         .as_array_mut()
         .filter(|a| amend || !a.is_empty())
         .context("请提供候选列表")?;
-    validate(clips)?;
+    structure(clips)?;
     let progress = cut::get(db, member, live.parse()?)?;
     let ordinal = progress.as_ref().map_or(1, |p| p.ordinal);
-    let completed = domain::completed_prefix(ordinal, clips.len()).context("方案缺少已处理条目")?;
-    // Historical slots remain subject to candidate_order and retain below.
-    if clips.len() > completed {
+    // Still verify identity/order for every frozen slot below.
+    let (work, repair) = work_window(job, ordinal, clips)?;
+    let completed = work.start;
+    ensure!(!(repair && amend), "返修仅允许修改当前条");
+    if !work.is_empty() {
+        watch::require(job, &clips[work.clone()])?;
+        keywords::activate(db, member, live)?;
+        if !repair {
+            watch::distinct(job, &clips[work.clone()])?;
+        }
+        for old in &clips[..completed] {
+            let prior = watch::ranges_for(old)?;
+            for item in &clips[work.clone()] {
+                ensure!(
+                    !watch::same_cut(&prior, &watch::ranges_for(item)?)?,
+                    "不得重复制作已处理的剪点"
+                );
+            }
+        }
         let (path, kind): (String, String) = db
             .query_row(
                 "SELECT source_path,kind FROM recordings WHERE member_id=? AND live_id=?",
@@ -207,7 +382,11 @@ fn update(job: Job, plan: &mut Value, amend: bool) -> Result<Revision> {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .context("原片不可用")?;
-        render::preflight(&safe(root, path)?, kind == "电台", &clips[completed..])?;
+        let prefix = pipeline::recording_prefix(db, member, live)?;
+        for clip in &clips[work.clone()] {
+            pipeline::cover_title(&prefix, clip)?;
+        }
+        render::preflight(&safe(root, path)?, kind == "电台", &clips[work.clone()])?;
     }
     if job.current()?.is_none() {
         ensure!(
@@ -243,13 +422,6 @@ fn update(job: Job, plan: &mut Value, amend: bool) -> Result<Revision> {
         progress.as_ref().is_none_or(|p| p.phase == "ready"),
         "先处理当前版本，变更待审条目先 revise"
     );
-    let repair = progress.is_some()
-        && exists(
-            db,
-            "SELECT 1 FROM rejection_decisions d JOIN candidates c ON c.clip_id=d.replacement WHERE c.batch=? AND member_id=? AND live_id=? AND position=?",
-            params![batch.id, member, live, ordinal],
-        )?;
-    ensure!(!(repair && amend), "返修仅允许修改当前条");
     let finished = amend && clips.len() == completed;
     ensure!(clips.len() >= ordinal || finished, "必须保留全部已处理候选");
     let state: String = db.query_row(
@@ -365,6 +537,9 @@ fn update(job: Job, plan: &mut Value, amend: bool) -> Result<Revision> {
     )?;
     for (i, clip) in clips.iter().enumerate() {
         ensure!(db.execute("INSERT INTO candidates(clip_id,batch,member_id,live_id,position,signature) VALUES(?,?,?,?,?,?) ON CONFLICT(clip_id) DO UPDATE SET position=excluded.position,signature=excluded.signature WHERE batch=excluded.batch AND member_id=excluded.member_id AND live_id=excluded.live_id",params![clip["clip_id"].as_str(),batch.id,member,live,i+1,signature(clip)?])?==1,"候选身份冲突");
+        if work.contains(&i) {
+            watch::bind(db, clip)?;
+        }
     }
     db.execute("UPDATE candidates SET state='removed' WHERE batch=? AND member_id=? AND live_id=? AND position IS NULL AND state='waiting'",key)?;
     if finished {
@@ -393,14 +568,9 @@ fn update(job: Job, plan: &mut Value, amend: bool) -> Result<Revision> {
 }
 pub fn skip(job: Job) -> Result<()> {
     let Job {
-        db,
-        member,
-        live,
-        root,
+        db, member, live, ..
     } = job;
-    let b = job.batch()?;
-    let mut plan: Value =
-        serde_json::from_slice(&fs::read(safe(root, b.plan.context("无方案")?)?)?)?;
+    let (b, mut plan) = saved(job)?;
     let count = if let Some(p) = cut::get(db, member, live.parse()?)? {
         ensure!(
             p.phase == "ready"
@@ -424,19 +594,35 @@ pub fn skip(job: Job) -> Result<()> {
 }
 pub fn replacement(job: Job, old: &str, pos: usize, version: &str, count: usize) -> Result<()> {
     let Job {
-        db,
-        member,
-        live,
-        root,
+        db, member, live, ..
     } = job;
-    let b = job.batch()?;
-    let mut plan: Value = serde_json::from_slice(&fs::read(safe(
-        root,
-        b.plan.as_ref().context("缺少原方案")?,
-    )?)?)?;
+    let (b, mut plan) = saved(job)?;
     let clips = plan["clips"].as_array_mut().context("缺少候选")?;
-    validate(clips)?;
+    // Retain the rejected snapshot verbatim until a corrected plan is supplied.
+    structure(clips)?;
     let total = clips.len();
+    let known: usize = db.query_row(
+        "SELECT COUNT(*) FROM candidates WHERE batch=? AND member_id=? AND live_id=? AND position IS NOT NULL",
+        params![b.id,member,live], |r| r.get(0))?;
+    ensure!(known == total, "返修方案条数不符");
+    for (i, item) in clips.iter().enumerate() {
+        ensure!(
+            exists(
+                db,
+                "SELECT 1 FROM candidates WHERE batch=? AND member_id=? AND live_id=? AND position=? AND clip_id=? AND signature=? AND state IN ('posted','skipped')",
+                params![
+                    b.id,
+                    member,
+                    live,
+                    i + 1,
+                    item["clip_id"].as_str(),
+                    signature(item)?
+                ]
+            )?,
+            "原方案第 {} 条与已处理记录不符",
+            i + 1
+        );
+    }
     let clip = clips
         .get_mut(pos.checked_sub(1).context("位置无效")?)
         .filter(|c| c["clip_id"] == old)
@@ -446,6 +632,10 @@ pub fn replacement(job: Job, old: &str, pos: usize, version: &str, count: usize)
     ensure!(db.execute("UPDATE candidates SET position=NULL WHERE clip_id=? AND signature=? AND state='posted' AND position=?",params![old,hash,pos])?==1,"原条目与方案不符");
     clip["clip_id"] = json!(new);
     db.execute("INSERT INTO candidates(clip_id,batch,member_id,live_id,position,signature) VALUES(?,?,?,?,?,?)",params![new,b.id,member,live,pos,hash])?;
+    if clip.get("watch").is_some() {
+        watch::require(job, std::slice::from_ref(clip))?;
+        watch::bind(db, clip)?;
+    }
     db.execute(
         "UPDATE rejection_decisions SET replacement=? WHERE version=?",
         params![new, version],
@@ -465,11 +655,9 @@ pub fn patch(job: Job, version: &str, by_id: bool, which: &str, text: &str) -> R
     ensure!(!text.trim().is_empty(), "字幕不能为空");
     let tx = job.db.unchecked_transaction()?;
     let job = Job { db: &tx, ..job };
-    let b = job.batch()?;
+    let (b, mut plan) = saved(job)?;
     let id = job.live.parse()?;
     let p = cut::get(&tx, job.member, id)?.context("无待复核版本")?;
-    let file = safe(job.root, b.plan.context("无方案")?)?;
-    let mut plan: Value = serde_json::from_slice(&fs::read(file)?)?;
     let clip = plan["clips"]
         .get_mut(p.ordinal.checked_sub(1).context("位置无效")?)
         .context("候选不存在")?;
@@ -512,10 +700,11 @@ pub fn patch(job: Job, version: &str, by_id: bool, which: &str, text: &str) -> R
     );
     let line = &mut lines[no - 1];
     ensure!(line[2] != text, "字幕未变化");
-    line[2] = json!(text);
+    let old = std::mem::replace(&mut line[2], json!(text));
     if line[3].as_str().is_some_and(|k| !text.contains(k)) {
         line[3] = Value::Null;
     }
+    crate::render::revise_marks(clip, no - 1, old.as_str().context("原字幕缺少正文")?)?;
     cut::transition(&tx, job.member, id, &p, domain::Phase::Ready, false)?;
     let rev = update(job, &mut plan, false)?;
     tx.commit()?;
@@ -523,30 +712,82 @@ pub fn patch(job: Job, version: &str, by_id: bool, which: &str, text: &str) -> R
 }
 
 pub fn pending_clip(job: Job, version: &str, ordinal: usize) -> Result<Value> {
-    let b = job.batch()?;
-    let path = ledger::safe(job.root, b.plan.context("缺少待复核方案")?)?;
-    let data: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let (b, data) = saved(job)?;
     let clip = &data["clips"][ordinal.checked_sub(1).context("候选序号异常")?];
     ensure!(
-        data["member_id"] == job.member.to_string()
-            && data["live_id"] == job.live
-            && data["revision"] == b.revision
-            && ledger::exists(
-                job.db,
-                "SELECT 1 FROM candidates JOIN render_versions USING(clip_id)
+        ledger::exists(
+            job.db,
+            "SELECT 1 FROM candidates JOIN render_versions USING(clip_id)
                      WHERE batch=? AND member_id=? AND live_id=? AND clip_id=? AND signature=?
                        AND position=? AND state='waiting' AND version=?",
-                params![
-                    b.id,
-                    job.member,
-                    job.live,
-                    clip["clip_id"].as_str().context("缺少候选身份")?,
-                    plan::signature(clip)?,
-                    ordinal,
-                    version
-                ]
-            )?,
+            params![
+                b.id,
+                job.member,
+                job.live,
+                clip["clip_id"].as_str().context("缺少候选身份")?,
+                plan::signature(clip)?,
+                ordinal,
+                version
+            ]
+        )?,
         "保存的方案与待审条目不符"
     );
     Ok(clip.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repair_checks_the_saved_owner_and_seals_but_only_rechecks_one_title() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let (db, mut plan) = ledger::sample_post(d.path())?;
+        let job = Job {
+            db: &db,
+            root: d.path(),
+            member: 7,
+            live: "42",
+        };
+        let old = json!({"clip_id":"b","title":"张元英仿妆","parts":[[4,6]]});
+        db.execute(
+            "INSERT INTO candidates VALUES('b','B',7,'42',2,?,'skipped')",
+            [signature(&old)?],
+        )?;
+        plan["clips"].as_array_mut().unwrap().push(old);
+        let clips = plan["clips"].as_array().unwrap();
+        assert!(work_window(job, 1, clips).is_err());
+        assert_eq!(work_window(job, 3, clips)?, (2..2, false));
+        db.execute_batch(
+            "UPDATE posts SET state='rejected';
+            INSERT INTO rejection_decisions VALUES('v','revise',NULL);",
+        )?;
+        for (path, bad) in [
+            ("/member_id", json!(7)),
+            ("/member_id", json!(null)),
+            ("/member_id", json!("07")),
+            ("/live_id", json!(42)),
+            ("/live_id", json!("43")),
+            ("/revision", json!(1)),
+            ("/clips/1/parts/0/0", json!(5)),
+        ] {
+            let mut changed = plan.clone();
+            *changed.pointer_mut(path).unwrap() = bad;
+            fs::write(d.path().join("plan.json"), serde_json::to_vec(&changed)?)?;
+            assert!(replacement(job, "a", 1, "v", 1).is_err(), "{path}");
+            assert!(exists(
+                &db,
+                "SELECT 1 FROM candidates WHERE clip_id='a' AND position=1",
+                []
+            )?);
+        }
+        db.execute_batch(
+            "UPDATE candidates SET position=NULL WHERE clip_id='a';
+            INSERT INTO candidates VALUES('repair','B',7,'42',1,'sig','waiting');
+            UPDATE rejection_decisions SET replacement='repair';",
+        )?;
+        assert_eq!(work_window(job, 1, clips)?, (0..1, true));
+        assert!(work_window(job, 1, &clips[1..]).is_err());
+        Ok(())
+    }
 }

@@ -20,6 +20,7 @@ exe=.tools/bin/live
 IDOLCUT_SOURCES=$({
     find -H live/src live/Cargo.toml live/Cargo.lock Designs/scenes.rs "$skill/templates/project/live/src" "$skill/templates/roster/src" "$skill/scripts/render" "$skill/scripts/domain" "$skill/scripts/integrity.rs" "$skill/scripts/login.rs" "$skill/scripts/model.rs" "$skill/references/palette.csv" -type f \( -name '*.rs' -o -name '*.sql' -o -name '*.csv' -o -name '*.json' -o -name 'Cargo.*' \) -exec cksum {} +
     if [ -f live/resources/members.json ]; then cksum live/resources/members.json; fi
+    cksum "$skill/scripts/titles.rs" "$skill/scripts/replacement.rs" "$skill/references/kpop.csv"
 } | LC_ALL=C sort | cksum)
 export IDOLCUT_SOURCES
 if [ "${1-}" = "--source-key" ]; then printf '%s\n' "$IDOLCUT_SOURCES"; exit 0; fi

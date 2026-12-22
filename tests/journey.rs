@@ -43,6 +43,50 @@ struct Project {
     root: PathBuf,
 }
 impl Project {
+    fn from_checkout(base: &Path, scratch: &Path) -> Self {
+        fn copy(from: &Path, to: &Path) {
+            assert!(!from.is_symlink());
+            if from.is_file() {
+                fs::copy(from, to).unwrap();
+                return;
+            }
+            fs::create_dir_all(to).unwrap();
+            for entry in fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name();
+                if name == "target" || name.to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                copy(&entry.path(), &to.join(name));
+            }
+        }
+        fs::create_dir_all(scratch).unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix("journey")
+            .tempdir_in(scratch)
+            .unwrap();
+        let root = tmp.path().join("work");
+        fs::create_dir_all(root.join("home/.config/IdolCut")).unwrap();
+        let skill = tmp.path().join("snh48-live-cut");
+        fs::create_dir_all(&skill).unwrap();
+        for name in [
+            "scripts",
+            "templates",
+            "references",
+            "LICENSE",
+            "SKILL.md",
+            "README.md",
+            "README.en.md",
+        ] {
+            copy(&base.join(name), &skill.join(name));
+        }
+        Project {
+            _tmp: tmp,
+            root,
+            skill,
+        }
+    }
+
     fn p(&self, s: &str) -> PathBuf {
         self.root.join(s)
     }
@@ -511,6 +555,21 @@ fn offline() {
         ("132", "testsrc2=size=360x640:rate=25", "25/1"),
     ] {
         p.media(id, Some(spec));
+        let mut bad = plan(id);
+        bad["clips"][0]["art"] = json!({"headline":"張員\n瑛的妆"});
+        write(p.p("names.json"), &bad);
+        for command in [
+            "plan titles names.json --json",
+            "export --local-only names.json --json",
+        ] {
+            let blocked: Value = serde_json::from_str(p.fails(command).trim()).unwrap();
+            assert_eq!(blocked["error"], "kpop_name_in_title");
+            assert_eq!(blocked["field"], "art.headline");
+        }
+        bad["clips"][0]["art"] = json!({"headline":"今天的妆"});
+        bad["clips"][0]["lines"][0] = json!([0.15, 0.63, "原话提到了张元英"]);
+        write(p.p("names.json"), &bad);
+        p.run("plan titles names.json --json");
         write(p.p("task.json"), &plan(id));
         p.run("export --local-only task.json");
         let output = p.scalar(&format!(
@@ -532,6 +591,10 @@ fn offline() {
     p.run("preview design 7 radio --task check");
     p.run("preview design 7 live 131 0.4 --task check");
     p.run("preview audio Source/131.mp4 0 1 --task check");
+    assert!(
+        p.fails("preview audio Source/../data/current.js 0 2")
+            .contains("项目路径无效")
+    );
     p.fails("preview audio Source/131.mp4 5 1 --task check");
     p.run("preview audio Source/131.mp4 0 1 --task other");
     let protected = p.p(&p.scalar("SELECT path FROM review_files WHERE task='other'"));
@@ -563,6 +626,8 @@ fn offline() {
     let movie = p.p(folder).join("02-独白/视频.mp4");
     let modified = movie.metadata().unwrap().modified().unwrap();
     p.fails("color 8 --name 随便粉");
+    p.fails("color 8 --name 蜜桃色附近");
+    p.fails("color 8 --name #FFDAB9");
     assert!(p.run("color 8 --name 蜜桃粉 --json").contains("#FFDAB9"));
     p.run("member 8 --json");
     assert_eq!(
@@ -577,7 +642,7 @@ fn offline() {
         )
         .unwrap();
     assert_eq!(export("")["pending"], json!([1]));
-    p.run("color 8 --name 蜜桃粉");
+    assert!(p.run("color 8 --name 蜜桃色 --json").contains("#FFDAB9"));
     let resumed = export("");
     assert_eq!(resumed["folder"], folder);
     assert_eq!(resumed["completed"], json!([1, 2]));
@@ -861,6 +926,9 @@ fn offline() {
     let why = p.fails(&publish);
     assert_eq!(p.events("upload"), 1, "{why}");
     p.fails(&publish);
+    p.fails(&format!("cut 133 restore {version}"));
+    p.fails(&format!("cut 133 retry {version} --check --json"));
+    p.fails(&format!("cut 133 retry {version}"));
     p.fails(&format!("cut 133 revise {version}"));
     assert_eq!(p.events("upload"), 1);
     let lock = fs::File::open(p.p("data/workflow.lock")).unwrap();
@@ -986,8 +1054,7 @@ fn offline() {
     assert_ne!(stale, p.version());
     p.fails(&format!("cut 134 publish {stale}"));
     let next = p.version();
-    let seal: Value =
-        serde_json::from_str(&p.run(&format!("cut 134 seal {next} standalone"))).unwrap();
+    let seal: Value = serde_json::from_str(&p.run(&format!("cut 134 seal {next} 1/2"))).unwrap();
     state["uncertain"] = json!(false);
     state["item"]["aid"] = json!(10);
     state["item"]["bvid"] = json!(second_id);
@@ -999,13 +1066,76 @@ fn offline() {
     cfg["dynamic"] = json!("新动态");
     write(p.p("biliup.json"), &cfg);
     p.fails(&format!("cut 134 publish {next}"));
-    fs::write(p.p("biliup.json"), original_config).unwrap();
+    fs::write(p.p("biliup.json"), &original_config).unwrap();
     state["uid"] = json!(88);
     server(&state);
     p.fails(&format!("cut 134 publish {next}"));
     state["uid"] = json!(77);
     server(&state);
-    p.run(&format!("cut 134 publish {next}"));
+    p.run("season configure 1/2");
+    p.run("season cached --json");
+    state["deny_sections"] = json!(true);
+    let check = format!("cut 134 retry {next} --check --json");
+    let retry = format!("cut 134 retry {next}");
+    for stop in 0..4 {
+        state["stop_at"] = json!(stop);
+        server(&state);
+        if stop == 0 || stop == 2 {
+            p.fails(&format!("cut 134 publish {next}"));
+        } else {
+            p.fails(&retry);
+        }
+        if stop == 0 {
+            // A pre-journal installation with a recorded receipt and one
+            // unspent attempt. Only this fixture's temporary database is used.
+            p.db().execute_batch("PRAGMA foreign_keys=OFF; BEGIN;
+                DROP TABLE submission_delivery;
+                CREATE TABLE old_attempts(attempt TEXT PRIMARY KEY,version TEXT NOT NULL UNIQUE REFERENCES review_seals(version),
+                    uid TEXT NOT NULL,started INTEGER NOT NULL,result TEXT NOT NULL,evidence TEXT,resolved INTEGER);
+                INSERT INTO old_attempts SELECT * FROM submission_attempts;
+                DROP TABLE submission_attempts;
+                ALTER TABLE old_attempts RENAME TO submission_attempts;
+                COMMIT;").unwrap();
+            p.run("queue --json");
+            // The synthetic project has already imported its roster. Changing
+            // the launcher input forces a new build, without touching the seal.
+            fs::create_dir_all(p.p("live/resources")).unwrap();
+            fs::write(p.p("live/resources/members.json"), b"[]").unwrap();
+        }
+        p.run(&check);
+        p.fails(&format!("cut 134 publish {next}"));
+        write(p.p("biliup.json"), &cfg);
+        p.fails(&check);
+        p.fails(&retry);
+        p.fails(&format!("cut 134 restore {next}"));
+        fs::write(p.p("biliup.json"), &original_config).unwrap();
+        if stop == 1 {
+            p.run(&format!("cut 134 restore {next}"));
+        } else if stop == 2 {
+            // Crash the grant after withdrawal. The original attempt must
+            // still be the live one on the next read-only inspection.
+            p.db()
+                .execute_batch(
+                    "CREATE TRIGGER interrupt_grant BEFORE INSERT ON uploader_permits
+                BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+                )
+                .unwrap();
+            p.fails(&retry);
+            p.db()
+                .execute_batch("DROP TRIGGER interrupt_grant")
+                .unwrap();
+            p.run(&check);
+        }
+    }
+    state["stop_at"] = Value::Null;
+    server(&state);
+    p.run(&retry);
+    p.fails(&retry);
+    p.fails(&format!("cut 134 restore {next}"));
+    p.fails(&format!("cut 134 publish {next}"));
+    state["deny_sections"] = json!(false);
+    server(&state);
+    p.run(&format!("audit {second_id}"));
     assert_eq!(p.events("upload"), 2);
     p.run(&format!("zone {second_id} --aid 10 --uid 77"));
     p.fails(&format!("zone {second_id} --aid 10 --uid 88"));
@@ -1197,7 +1327,7 @@ impl Project {
         assert!(self.fails(&publish).contains("cast_changed"));
         fs::write(self.p(".tools/bin/palette"), "#!/bin/sh\necho 07\n").unwrap();
         self.run("color 8");
-        assert!(self.run(&format!("cut 137 show --json")).contains("warn"));
+        assert!(self.run("cut 137 show --json").contains("warn"));
         self.run("settings 7 serial");
         self.run("settings global keywords add 临时");
         assert!(self.fails(&publish).contains("keyword_review_changed"));
@@ -1262,6 +1392,17 @@ impl Project {
         let direct = "workflow serial.json standalone --publish-all --json";
         let uploads = self.events("upload");
         let renders = self.scalar("SELECT CAST(count(*) AS TEXT) FROM render_versions");
+        let mut blocked_title = task.clone();
+        blocked_title["clips"][3]["art"] = json!({"topic":"WON-YOUNG"});
+        write(self.p("serial.json"), &blocked_title);
+        let result: Value = serde_json::from_str(self.fails(direct).trim()).unwrap();
+        assert_eq!(result["ordinal"], 4);
+        assert_eq!(result["error"], "kpop_name_in_title");
+        assert_eq!(self.events("upload"), uploads);
+        assert_eq!(
+            self.scalar("SELECT CAST(count(*) AS TEXT) FROM render_versions"),
+            renders
+        );
         let mut incomplete = task.clone();
         incomplete["clips"][0]
             .as_object_mut()
@@ -1375,7 +1516,20 @@ impl Project {
             self.fails("workflow 135 standalone --publish-all --json")
                 .contains("direct_scope_changed")
         );
-        let report = profile("workflow 135 awaiting-season --publish-all --reauthorize --json");
+        state["stop_at"] = json!(3);
+        write(self.p("state"), state);
+        self.fails("workflow 135 awaiting-season --publish-all --reauthorize --json");
+        let saved = self.version();
+        self.run(&format!("cut 135 retry {saved} --check --json"));
+        self.fails(&format!("cut 135 retry {saved}"));
+        state["stop_at"] = Value::Null;
+        write(self.p("state"), state);
+        self.fails(&format!(
+            "workflow 135 standalone --publish-all --resume-version {saved} --json"
+        ));
+        let report = profile(&format!(
+            "workflow 135 awaiting-season --publish-all --resume-version {saved} --json"
+        ));
         assert_eq!(report["season_reminders"].as_array().unwrap().len(), 1);
         assert_eq!(
             profile("queue --json")["awaiting_seasons"]
@@ -1565,6 +1719,32 @@ fn upgrade() {
     assert_eq!(baseline, fs::read(p.p(".tools/bin/live")).unwrap());
     fs::write(shared, body).unwrap();
     p.install(&["--build"], true);
+    // A separate Cargo target is used for replacement. Exercise the documented
+    // entry point against a backdated upgrade without invoking the uploader.
+    let build_replace = |ok| {
+        invoke(
+            Command::new("sh").current_dir(&p.root).args([
+                "uploader/build.sh",
+                "--replace",
+                "--offline",
+            ]),
+            ok,
+            &[],
+        )
+    };
+    build_replace(true);
+    let replace = p.skill.join("scripts/uploader/replace.rs");
+    let src = fs::read(&replace).unwrap();
+    fs::write(&replace, b"compile_error!(\"stale replacement\");").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&replace)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(315532800))
+        .unwrap();
+    assert!(build_replace(false).contains("stale replacement"));
+    fs::write(&replace, src).unwrap();
+    build_replace(true);
     assert_eq!(fs::read(p.p("biliup.json")).unwrap(), cfg);
     for local in ["live/src/replay.rs", "Designs/scenes.rs"] {
         assert!(fs::read(p.p(local)).unwrap().ends_with(b"// local\n"));

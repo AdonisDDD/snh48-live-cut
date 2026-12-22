@@ -43,6 +43,15 @@ CREATE TABLE IF NOT EXISTS render_versions(
 CREATE TABLE IF NOT EXISTS review_seals(
  version TEXT PRIMARY KEY REFERENCES render_versions(version), uid TEXT NOT NULL,
  snapshot TEXT NOT NULL, sealed INTEGER NOT NULL);
+-- Execution references survive plan cleanup. Do not infer historical observations.
+CREATE TABLE IF NOT EXISTS watch_uses(
+ clip_id TEXT PRIMARY KEY REFERENCES candidates(clip_id), source_key TEXT NOT NULL,
+ version INTEGER NOT NULL, event_id INTEGER NOT NULL, cut_key TEXT NOT NULL,
+ book_hash TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS review_titles(
+ task TEXT PRIMARY KEY REFERENCES review_origins(task), title TEXT NOT NULL,video_digest TEXT NOT NULL,cover_digest TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS keyword_skips(
+ version TEXT PRIMARY KEY REFERENCES render_versions(version), reason TEXT NOT NULL CHECK(json_valid(reason)));
 CREATE TABLE IF NOT EXISTS posts(
  version TEXT PRIMARY KEY REFERENCES review_seals(version), uid TEXT NOT NULL,
  member_id INTEGER NOT NULL, live_id TEXT NOT NULL, clip_id TEXT NOT NULL UNIQUE,
@@ -61,6 +70,27 @@ CREATE TABLE IF NOT EXISTS local_tasks(
  UNIQUE(member_id,live_id,revision));
 CREATE TABLE IF NOT EXISTS review_files(
  path TEXT PRIMARY KEY,task TEXT NOT NULL,identity TEXT NOT NULL);
+-- A registered file alone cannot establish which clip or title rules produced it.
+CREATE TABLE IF NOT EXISTS review_clips(
+ task TEXT PRIMARY KEY, member_id INTEGER NOT NULL, live_id TEXT NOT NULL, clip_id TEXT NOT NULL,
+ rules TEXT NOT NULL, video_digest TEXT NOT NULL, cover_digest TEXT NOT NULL);
+-- Older files without an origin remain available locally, never for an edit.
+CREATE TABLE IF NOT EXISTS review_origins(
+ task TEXT PRIMARY KEY, batch TEXT NOT NULL, revision INTEGER NOT NULL, position INTEGER NOT NULL,
+ clip_id TEXT NOT NULL, signature TEXT NOT NULL, version TEXT, study INTEGER NOT NULL,
+ video_digest TEXT NOT NULL);
+-- The initial seal and accepted JSON remain immutable. A later, authorized
+-- season addition starts as an intent until the public episode is visible.
+CREATE TABLE IF NOT EXISTS edit_bindings(
+ bvid TEXT NOT NULL, cid TEXT NOT NULL, target TEXT NOT NULL, episode_id TEXT,
+ PRIMARY KEY(bvid,cid));
+CREATE TABLE IF NOT EXISTS edit_checks(
+ bvid TEXT NOT NULL, receipt TEXT NOT NULL, verified INTEGER NOT NULL CHECK(verified IN (0,1)),
+ PRIMARY KEY(bvid,receipt));
+-- Only receipts rechecked with creator tags, visibility and episode identity.
+CREATE TABLE IF NOT EXISTS edition_proofs(
+ bvid TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(bvid,receipt),
+ FOREIGN KEY(bvid,receipt) REFERENCES edit_checks(bvid,receipt));
 CREATE TABLE IF NOT EXISTS local_exports(
  member_id INTEGER NOT NULL, live_id TEXT NOT NULL, folder TEXT NOT NULL,
  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(member_id,live_id,folder));
@@ -87,7 +117,7 @@ CREATE TRIGGER IF NOT EXISTS account_removed AFTER DELETE ON member_accounts BEG
  INSERT INTO binding_epochs VALUES(OLD.member_id,1) ON CONFLICT(member_id) DO UPDATE SET epoch=epoch+1;
 END;
 CREATE TABLE IF NOT EXISTS submission_attempts(
- attempt TEXT PRIMARY KEY,version TEXT NOT NULL UNIQUE REFERENCES review_seals(version),
+ attempt TEXT PRIMARY KEY,version TEXT NOT NULL REFERENCES review_seals(version),
  uid TEXT NOT NULL,started INTEGER NOT NULL, result TEXT NOT NULL CHECK(result IN ('unknown','recorded','no_post')),
  evidence TEXT, resolved INTEGER);
 CREATE TABLE IF NOT EXISTS deletion_intents(
@@ -98,6 +128,30 @@ CREATE TABLE IF NOT EXISTS redo_history(
  reason TEXT NOT NULL,requested INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS uploader_permits(
  attempt TEXT PRIMARY KEY REFERENCES submission_attempts(attempt), request_hash TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0);
+CREATE UNIQUE INDEX IF NOT EXISTS active_submission ON submission_attempts(version) WHERE result<>'no_post';
+CREATE TABLE IF NOT EXISTS submission_delivery(
+ attempt TEXT PRIMARY KEY REFERENCES submission_attempts(attempt),
+ stage INTEGER NOT NULL CHECK(stage BETWEEN 0 AND 5), reason TEXT,
+ bvid TEXT UNIQUE, aid TEXT, CHECK((stage=5)=(bvid IS NOT NULL)),CHECK(aid IS NULL OR bvid IS NOT NULL));
+CREATE TABLE IF NOT EXISTS season_routes(
+ member_id INTEGER NOT NULL,uid TEXT NOT NULL,epoch INTEGER NOT NULL,
+ season_id TEXT NOT NULL,section_id TEXT NOT NULL,season_title TEXT NOT NULL,section_title TEXT NOT NULL,
+ confirmed INTEGER NOT NULL CHECK(confirmed IN (0,1)),checked INTEGER NOT NULL,
+ PRIMARY KEY(member_id,uid,epoch,season_id,section_id));
+CREATE TABLE IF NOT EXISTS season_tasks(
+ bvid TEXT PRIMARY KEY REFERENCES posts(bvid),target TEXT NOT NULL,
+ status TEXT NOT NULL CHECK(status IN ('pending','adding','uncertain','verified')), reason TEXT);
+-- Never backfill from historical posts. One timer per newly sealed receipt.
+CREATE TABLE IF NOT EXISTS season_wakes(
+ version TEXT PRIMARY KEY REFERENCES posts(version), bvid TEXT NOT NULL UNIQUE REFERENCES posts(bvid),
+ next_at INTEGER NOT NULL CHECK(next_at>0));
+CREATE TABLE IF NOT EXISTS season_waivers(
+ version TEXT PRIMARY KEY REFERENCES posts(version), bvid TEXT NOT NULL REFERENCES posts(bvid),
+ target TEXT NOT NULL, prior_status TEXT NOT NULL, prior_reason TEXT, decided INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS season_waiver_checks(
+ version TEXT PRIMARY KEY REFERENCES posts(version),bvid TEXT UNIQUE NOT NULL REFERENCES posts(bvid),
+ target TEXT NOT NULL,uid TEXT NOT NULL,epoch INTEGER NOT NULL CHECK(epoch>=0),
+ checked INTEGER NOT NULL CHECK(checked>0),missing INTEGER NOT NULL CHECK(missing=1));
 CREATE TABLE IF NOT EXISTS query_coverage(uid TEXT NOT NULL,bvid TEXT NOT NULL,checked INTEGER NOT NULL,PRIMARY KEY(uid,bvid));
 CREATE TABLE IF NOT EXISTS season_reminders(uid TEXT NOT NULL,member_id INTEGER NOT NULL,batch TEXT NOT NULL,bvid TEXT NOT NULL,PRIMARY KEY(uid,member_id,batch));
 

@@ -12,22 +12,18 @@ pub fn resolve(root: &Path, key: &str) -> Result<Member> {
     resolve_in(&members::local(root)?, key)
 }
 pub(crate) fn resolve_in(db: &Connection, key: &str) -> Result<Member> {
-    let mut stmt = db.prepare(
-        "SELECT id,owner_name,group_name,team FROM members
-   WHERE CASE WHEN ?1 IS NULL THEN owner_name=?2 ELSE id=?1 END",
-    )?;
-    let mut rows = stmt.query(params![key.parse::<i64>().ok(), key])?;
+    let plan = domain::boundary::member_query(key, domain::directory::parse_id(key.as_bytes()));
+    let mut stmt = db.prepare(plan.sql)?;
+    let mut rows = stmt.query(ticket::params(plan.args))?;
     let row = rows.next()?.context("未找到成员，请先核对本地成员库")?;
     let id: Option<i64> = row.get(0)?;
     let name = row.get(1)?;
     let group = row.get(2)?;
     let team = row.get(3)?;
-    ensure!(
-        rows.next()?.is_none(),
-        "姓名重复，请通过 members find 核对后指定成员 ID"
-    );
+    let id =
+        domain::directory::unique_id(id, rows.next()?.is_some()).map_err(anyhow::Error::msg)?;
     Ok(Member {
-        id: id.context("缺少稳定成员 ID，保留资料但无法安全绑定")?,
+        id,
         name,
         group,
         team,
@@ -35,6 +31,9 @@ pub(crate) fn resolve_in(db: &Connection, key: &str) -> Result<Member> {
 }
 
 pub(crate) fn colors(root: &Path) -> Result<Connection> {
+    if let Some(db) = control::inspection(root, "data/support_colors.sqlite3")? {
+        return Ok(db);
+    }
     let mut db = Connection::open(root.join("data/support_colors.sqlite3"))?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let legacy: bool = tx.query_row(
@@ -47,7 +46,8 @@ pub(crate) fn colors(root: &Path) -> Result<Connection> {
         [],
         |r| r.get(0),
     )?;
-    if legacy && !migrated {
+    let rename = domain::cast::needs_migration(legacy, migrated);
+    if rename {
         // 空项目可先建配色表。只有迁移旧版姓名绑定时才需要真实名册。
         let path = root.join("data/members.sqlite3");
         ensure!(path.is_file(), "旧配色迁移需要先导入成员名册");
@@ -61,7 +61,7 @@ pub(crate) fn colors(root: &Path) -> Result<Connection> {
  member_id INTEGER PRIMARY KEY,member TEXT NOT NULL,color_name TEXT NOT NULL,official_hex TEXT,
  on_light TEXT NOT NULL,on_dark TEXT NOT NULL,underline TEXT NOT NULL,paper TEXT NOT NULL,source TEXT NOT NULL);")?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS palette_order(member_id INTEGER PRIMARY KEY, codes TEXT NOT NULL)")?;
-    if legacy && !migrated {
+    if rename {
         let mut lookup = tx.prepare(
             "SELECT c.rowid,coalesce(min(m.id),0),count(m.owner_name)
             FROM old_colors c LEFT JOIN roster.members m ON m.owner_name=c.member GROUP BY c.rowid",
@@ -108,10 +108,14 @@ pub fn palette_info(root: &Path, m: &Member) -> Result<Palette> {
     palette_in(&colors(root)?, m)
 }
 pub(crate) fn palette_in(db: &Connection, m: &Member) -> Result<Palette> {
-    let mut value=db.query_row("SELECT coalesce(official_hex,on_dark),on_light,on_dark,underline,paper,source FROM support_colors WHERE member_id=?",[m.id],|r|{
- let [main,ink,pink,mark,paper,source]=[0,1,2,3,4,5].map(|i|r.get::<_,String>(i));
- Ok(json!({"main":main?,"ink":ink?,"pink":pink?,"mark":mark?,"paper":paper?,"source":source?}))
- }).optional()?;
+    let query = domain::cast::palette(m.id);
+    let mut value = db
+        .query_row(query.sql, ticket::params(query.args), |r| {
+            let [main, ink, pink, mark, paper, source] =
+                [0, 1, 2, 3, 4, 5].map(|i| r.get::<_, String>(i));
+            Ok(json!({"main":main?,"ink":ink?,"pink":pink?,"mark":mark?,"paper":paper?,"source":source?}))
+        })
+        .optional()?;
     if let Some(v) = &mut value {
         let hex = v["main"].as_str().context("缺少主色")?;
         let ordered = match penlight::ordered(db, m.id, hex)? {
@@ -164,33 +168,18 @@ pub(crate) fn save_selection(root: &Path, m: &Member, codes: &[String]) -> Resul
 
 fn named(raw: &str) -> Result<String> {
     ensure!(!raw.trim().is_empty(), "色名为空");
-    let matches = SWATCHES
+    let rows = SWATCHES
         .lines()
         .skip(1)
-        .filter_map(|row| {
-            let [id, zh, ja, _, css, aliases]: [&str; 6] =
-                row.split(',').collect::<Vec<_>>().try_into().ok()?;
-            Some((
-                id,
-                [zh, ja, css]
-                    .into_iter()
-                    .chain(aliases.split('|'))
-                    .any(|s| s == raw),
-            ))
-        })
+        .map(str::as_bytes)
         .collect::<Vec<_>>();
-    let i = domain::unique_match(&matches.iter().map(|v| v.1).collect::<Vec<_>>())
-        .context("色名未唯一精确匹配，请点选色卡")?;
-    Ok(matches[i].0.to_owned())
+    let id =
+        domain::wire::named(&rows, raw.as_bytes()).context("色名未唯一精确匹配，请点选色卡")?;
+    Ok(std::str::from_utf8(id)?.to_owned())
 }
 pub fn by_name(root: &Path, m: &Member, names: &[String]) -> Result<()> {
     let codes = names.iter().map(|s| named(s)).collect::<Result<Vec<_>>>()?;
     save_colors(root, m, &codes, "用户指定色名")
-}
-#[test]
-fn exact_palette_only() {
-    assert_eq!(named("蜜桃色").unwrap(), named("蜜桃粉").unwrap());
-    assert!(named("蜜桃色附近").is_err() && named("#FFDAB9").is_err());
 }
 fn save_colors(root: &Path, m: &Member, codes: &[String], source: &str) -> Result<()> {
     let hex = penlight::selection(codes).context("请按顺序选择不重复的有效色卡编号")?[0].2;
@@ -279,6 +268,12 @@ struct Preferences {
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct VisualStyle {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    chapter_templates: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    motion_templates: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mark_templates: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     style: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -305,30 +300,29 @@ struct SeasonHint {
     section_id: String,
 }
 
-pub fn mode(db: &Connection, id: i64) -> Result<&'static str> {
-    let value: Option<String> = db
-        .query_row(
-            "SELECT mode FROM member_settings WHERE member_id=?",
-            [id],
-            |r| r.get(0),
+pub fn season_hint(db: &Connection, id: i64) -> Result<Option<(String, [String; 2])>> {
+    Ok(preferences(db, id)?.season.map(|v| {
+        (
+            format!("{}/{}", v.season_id, v.section_id),
+            [v.title, v.section],
         )
+    }))
+}
+
+pub fn mode(db: &Connection, id: i64) -> Result<&'static str> {
+    let plan = domain::source::setting(id, domain::source::MemberField::Mode);
+    let value: Option<String> = db
+        .query_row(plan.sql, ticket::params(plan.args), |r| r.get(0))
         .optional()?;
-    match value.as_deref() {
-        None | Some("serial") => Ok("serial"),
-        Some("direct") => Ok("direct"),
-        _ => bail!("成员模式无效，请先核对设置"),
-    }
+    domain::source::member_mode(value.as_deref()).context("成员模式无效，请先核对设置")
 }
 
 fn preferences(db: &Connection, id: i64) -> Result<Preferences> {
+    let plan = domain::source::setting(id, domain::source::MemberField::Preferences);
     let raw: Option<String> = db
-        .query_row(
-            "SELECT preferences FROM member_settings WHERE member_id=?",
-            [id],
-            |r| r.get(0),
-        )
+        .query_row(plan.sql, ticket::params(plan.args), |r| r.get(0))
         .optional()?;
-    Ok(serde_json::from_str(raw.as_deref().unwrap_or("{}")).context("成员偏好格式不正确")?)
+    serde_json::from_str(domain::source::preferences(raw.as_deref())).context("成员偏好格式不正确")
 }
 
 // Import legacy local preferences atomically. Never overwrite a subsequent DB edit.
@@ -416,18 +410,31 @@ pub fn settings(root: &Path, db: &Connection, key: &str, args: &[&str]) -> Resul
             );
             let tx = db.unchecked_transaction()?;
             let prior = mode(&tx, m.id)?;
-            let merged:String=tx.query_row("SELECT json_patch(coalesce((SELECT preferences FROM member_settings WHERE member_id=?),'{}'),?)",params![m.id,patch.to_string()],|r|r.get(0))?;
+            let text = patch.to_string();
+            let merge = domain::source::merge_preferences(m.id, &text);
+            let merged: String =
+                tx.query_row(merge.sql, ticket::params(merge.args), |r| r.get(0))?;
             let _: Preferences = serde_json::from_str(&merged).context("成员偏好格式不正确")?;
-            let changes = tx.execute(
-                "INSERT INTO member_settings(member_id,preferences) VALUES(?,?)
-                ON CONFLICT(member_id) DO UPDATE SET preferences=excluded.preferences",
-                params![m.id, merged],
-            )?;
-            let saved: String = tx.query_row(
-                "SELECT preferences FROM member_settings WHERE member_id=?",
-                [m.id],
-                |r| r.get(0),
-            )?;
+            let write = domain::source::save_preferences(m.id, &merged);
+            let changes = tx.execute(write.sql, ticket::params(write.args))?;
+            let read = domain::source::setting(m.id, domain::source::MemberField::Preferences);
+            let saved: String = tx.query_row(read.sql, ticket::params(read.args), |r| r.get(0))?;
+            if fields.contains_key("season") {
+                tx.execute(
+                    "UPDATE season_routes SET confirmed=0 WHERE member_id=?",
+                    [m.id],
+                )?;
+                if let Some((target, names)) = season_hint(&tx, m.id)? {
+                    audit::target(&target)?;
+                    if ledger::exists(
+                        &tx,
+                        "SELECT 1 FROM member_accounts WHERE member_id=?",
+                        [m.id],
+                    )? {
+                        audit::configure(&tx, root, m.id, &target, Some(&names))?;
+                    }
+                }
+            }
             ensure!(
                 domain::member_write(
                     m.id,
@@ -486,7 +493,7 @@ pub fn seed_designs(root: &Path, roster: &Connection, db: &mut Connection) -> Re
 // 渲染器只接收本人的当前节目偏好。没有预设也可以独立设计。
 pub fn design(db: &Connection, id: i64, radio: bool) -> Result<Value> {
     let prefs = preferences(db, id)?;
-    let visual = if radio { prefs.radio } else { prefs.live };
+    let visual = domain::source::style(prefs.live, prefs.radio, radio);
     match visual {
         Some(style) => Ok(serde_json::to_value(style)?),
         None => Ok(json!({})),

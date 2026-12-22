@@ -1,7 +1,6 @@
 // Adapted from biliup v1.3.8. Copyright (c) 2019 ForgQi. See uploader/LICENSE (MIT).
-use crate::ReqwestClientBuilderExt;
 use crate::error::{Kind, Result};
-use crate::uploader::credential::LoginInfo;
+pub use crate::uploader::credential::{BiliBili, Submission};
 use serde::ser::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -208,38 +207,84 @@ impl Video {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct BiliBili {
-    pub client: reqwest::Client,
-    pub login_info: LoginInfo,
-}
+impl Submission {
+    pub async fn sync_episode_title(self, body: &Value) -> Result<Value> {
+        let session = self.take();
+        Ok(session
+            .client()
+            .post("https://member.bilibili.com/x2/creative/web/season/section/episode/edit")
+            .header("Origin", "https://member.bilibili.com")
+            .header(
+                "Referer",
+                "https://member.bilibili.com/platform/upload-manager/ep",
+            )
+            .query(&[("csrf", session.get_csrf()?)])
+            .timeout(Duration::from_secs(30))
+            .json(body)
+            .send()
+            .await?
+            .json()
+            .await?)
+    }
 
-impl BiliBili {
+    pub async fn edit_single(self, body: &Value) -> Result<Value> {
+        let session = self.take();
+        if body["aid"].as_u64().unwrap_or(0) == 0
+            || body["videos"].as_array().map(Vec::len) != Some(1)
+            || body["videos"][0]["cid"].as_u64().unwrap_or(0) == 0
+        {
+            return Err(Kind::Custom("缺少原稿或新视频编号".into()));
+        }
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            .to_string();
+        let mut body = body.clone();
+        body["csrf"] = Value::from(session.get_csrf()?);
+        Ok(session
+            .client()
+            .post("https://member.bilibili.com/x/vu/web/edit")
+            .header("Origin", "https://member.bilibili.com")
+            .header(
+                "Referer",
+                "https://member.bilibili.com/platform/upload/video/frame",
+            )
+            .query(&[("t", ts.as_str()), ("csrf", session.get_csrf()?)])
+            .timeout(Duration::from_secs(60))
+            .json(&body)
+            .send()
+            .await?
+            .json()
+            .await?)
+    }
+
     /// 通过 Web 接口投稿
-    pub async fn submit_by_web(
-        &self,
-        studio: &Studio,
-        proxy: Option<&str>,
-    ) -> Result<ResponseData> {
+    pub async fn submit_by_web(self, studio: &Studio) -> Result<ResponseData> {
+        let session = self.take();
+        let payload = serde_json::to_value(studio)?;
+        if !crate::rules::headline::request(
+            &crate::observe::fields(&payload),
+            &crate::observe::fields(&payload["videos"][0]),
+            studio.title.as_bytes(),
+        ) {
+            return Err(Kind::Custom("投稿请求正文与分 P 标题不符".into()));
+        }
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis();
-        let csrf = self.get_csrf()?;
+        let csrf = session.get_csrf()?;
 
         let url_str = "https://member.bilibili.com/x/vu/web/add/v3";
         let params = [("t", ts.to_string()), ("csrf", csrf.to_string())];
         let url = reqwest::Url::parse_with_params(url_str, &params).unwrap();
 
-        let jar = self.web_cookie_jar(&url)?;
-
-        let ret: ResponseData = reqwest::Client::proxy_builder(proxy)
-            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36")
-            .cookie_provider(std::sync::Arc::new(jar))
-            .timeout(Duration::new(60, 0))
-            .build()?
+        let ret: ResponseData = session
+            .client()
             .post(url)
-            .json(studio)
+            .timeout(Duration::from_secs(60))
+            .json(&payload)
             .send()
             .await?
             .json()
@@ -251,10 +296,32 @@ impl BiliBili {
             Err(Kind::Custom(format!("{:?}", ret)))
         }
     }
-
+}
+impl BiliBili {
+    pub async fn archive(&self, aid: u64) -> Result<Value> {
+        Ok(self
+            .client()
+            .get(format!(
+                "https://member.bilibili.com/x/vupre/web/archive/view?aid={aid}"
+            ))
+            .send()
+            .await?
+            .json()
+            .await?)
+    }
+    pub async fn public_page(&self, bv: &str) -> Result<Value> {
+        Ok(self
+            .client()
+            .get("https://api.bilibili.com/x/web-interface/view")
+            .query(&[("bvid", bv)])
+            .send()
+            .await?
+            .json()
+            .await?)
+    }
     pub(crate) fn get_csrf(&self) -> Result<&str> {
         let csrf = self
-            .login_info
+            .info()
             .cookie_info
             .get("cookies")
             .and_then(|c| c.as_array())
@@ -271,7 +338,7 @@ impl BiliBili {
 
     pub async fn cover_up(&self, input: &[u8]) -> Result<String> {
         let response = self
-            .client
+            .client()
             .post("https://member.bilibili.com/x/vu/web/cover/up")
             .form(&json!({
                 "cover": format!("data:image/jpeg;base64,{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, input)),
@@ -295,21 +362,6 @@ impl BiliBili {
         } else {
             Err(Kind::Custom(format!("{res:?}")))
         }
-    }
-    fn web_cookie_jar(&self, url: &reqwest::Url) -> Result<reqwest::cookie::Jar> {
-        let jar = reqwest::cookie::Jar::default();
-        let cookies = self
-            .login_info
-            .cookie_info
-            .get("cookies")
-            .and_then(|c: &Value| c.as_array())
-            .ok_or("get cookie error")?;
-        for cookie in cookies {
-            if let (Some(name), Some(value)) = (cookie["name"].as_str(), cookie["value"].as_str()) {
-                jar.add_cookie_str(&format!("{name}={value}"), url);
-            }
-        }
-        Ok(jar)
     }
 }
 #[derive(Deserialize, Serialize, Debug, Clone)]
