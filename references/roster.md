@@ -7,7 +7,7 @@
 - 重名时由 Codex 用 `./idolcut members find 姓名 --team 队伍 --generation 期数` 同时核对两项。只查本地，两个参数必须成对给出，不与更新来源混用。仅姓名查询会列出同名记录并返回歧义错误。不得选第一行、只看在团成员、忽略无 ID 行，或因只有一个 ID 就自动认定身份。
 - 名册使用 `team` 与可选文本 `generation`。两项取自同一行，按原文比对，不换算期数写法。查询参数去首尾空白。名册中缺项、空值、空白或首尾带空白的字段不能用来确认或排除。只有一行同时匹配两项、ID 为正，且其他同名行至少有一项已知不符，才采用其 ID。否则保留待核实状态。已有独立核实的 ID 可直接使用。
 - 旧快照可缺省期数。导入时仅在期数为文本时把它写入原有 profile 文档，缺省或 null 时省略，其他类型拒绝。只用已核实的资料，不从团体、在团状态、入库顺序或姓名推算。快照更新后以新记录为准。
-- `./idolcut members find 姓名` 核实身份和主色，重名先消歧。有效配色直接复用。用户明确给出主辅色时用 `./idolcut color 成员ID --name 主色名 辅色名 --json`，单色省略辅色。只接受内置 24 色的唯一精确名称或别名，按顺序整体保存，拒绝近似匹配、编号、色值、重复和歧义。核对返回的 palette.ordered。不得猜色、直接改库或切换主播。
+- `./idolcut members find 姓名` 核实身份和主色，重名先消歧。有效配色直接复用。用户明确给出主辅色时用 `./idolcut color 成员ID --name 主色名 辅色名 --json`，单色省略辅色。只接受内置色卡的唯一精确名称或别名，按顺序整体保存，拒绝近似匹配、编号、色值、重复和歧义。核对返回的 palette.ordered。不得猜色、直接改库或切换主播。
 - 未指定时新增用 `./idolcut member 姓名或ID`，更改用 `./idolcut color 成员ID` 打开色卡。匹配失败或旧色无效时请用户明确色名或点选，取消保留旧值。切换用 `./idolcut use 成员ID`。
 - `./idolcut profile` 核对当前成员，`./idolcut design list` 查看其他构思。成员素材按 ID 隔离，只沿用适用的明确偏好。无配置时根据素材设计，按成员模式制作。
 - 仅点色时缺少图形工具，可在项目根目录运行 `sh "$SKILL_DIR/scripts/install" --palette`。色卡独立使用 GPUI 和 GPUI Kit，命令行查人及渲染无需打开窗口。
@@ -30,11 +30,7 @@
 - 在 `keywords` 后加 `add 词一 词二` 新增，已有规则不覆盖。`remove 词一 词二` 仅删除指定范围的词。文字主题与人员同名时用 `remove term:主题` 指明文字主题。批量修改失败会整体回滚。
 - 有特定语境时用 `./idolcut settings 成员ID keywords update --json`，全局用 `global` 替代 ID。标准输入传 JSON 数组，按主题完整替换对应规则，其余保留。先回读旧值，保留用户未要求更改的部分。检查结果和范围。
 
-```json
-[{"term":"活动延期","meaning":"关注已公布活动推迟的讨论，区分个人迟到。","aliases":["改期","往后挪"],"context":["活动","见面会"]}]
-```
-
-`meaning` 写清主体、关系、范围和容易混淆的情况。`term` 为主题名。`aliases` 供定位其他说法，`context` 非空时仅提示前后各 24 个归一化字符内含限定词的别名。主题名始终可提示。定位不到也要[结合语境判断](editing.md#逐条判断关注主题)。改词不会改模式或授权投稿。
+每项的 `meaning` 写清主体、关系、范围和容易混淆的情况。`term` 为主题名。`aliases` 供定位其他说法，`context` 非空时由 Rust 检查别名附近的限定词。主题名始终可提示。定位不到也要[结合语境判断](editing.md#逐条判断关注主题)。改词不会改模式或授权投稿。
 
 ## 1. 先区分本地资料和新项目
 
@@ -56,32 +52,7 @@
 
 通过[项目初始化](project.md)完成构建的目录可直接执行下表中的命令，也可用 `./idolcut members` 替代 `.tools/bin/roster`。下方构建步骤仅供独立建库时使用。优先复用已有的同等命令。项目缺少建库能力时，使用技能内的 [Rust 模板](../templates/roster/Cargo.toml)。准备 Rust、Cargo 和本机 C 编译工具。在线取数还需要 curl。把 `SKILL_DIR` 设为本技能的绝对路径，在目标项目根目录执行。目标目录存在时先检查，不能覆盖现有代码。
 
-```sh
-(
-    set -eu
-    umask 077
-    skill=$(cd "$SKILL_DIR" && pwd -P)
-    for dir in .tmp .tmp/roster .tools .tools/bin; do
-        [ ! -L "$dir" ] || exit 1
-        mkdir -p "$dir"
-    done
-    link=.tools/snh48-live-cut
-    if [ ! -e "$link" ] && [ ! -L "$link" ]; then
-        ln -s "$skill" "$link"
-    fi
-    [ "$link" -ef "$skill" ] || exit 1
-    export TMPDIR="$PWD/.tmp"
-    cargo build --locked --offline --manifest-path "$skill/templates/roster/Cargo.toml" --target-dir .tmp/roster
-    dst=.tools/bin/roster
-    if [ -e "$dst" ] || [ -L "$dst" ]; then
-        [ -f "$dst" ] && [ ! -L "$dst" ] && [ -x "$dst" ] && cmp -s .tmp/roster/debug/roster "$dst"
-    else
-        install -m 755 .tmp/roster/debug/roster "$dst"
-    fi
-)
-```
-
-保持技能目录可用，单独复制名册目录会缺少共享模块。已有链接指向其他技能或工具内容不同时先核实来源，不能覆盖。缺少构建依赖且允许联网时可去掉 `--offline` 取得锁定依赖。按下表选择初始化命令。在线路径用于本地无资料且已核实上游时。只展示与用户请求相关的结果。
+独立构建执行 `sh "$SKILL_DIR/scripts/install" --roster`。安装器核对项目忽略规则、技能链接和已有程序，只准备名册工具，不展开整个工作项目。已有链接指向其他技能或工具内容不同时先核实来源，不能覆盖。缺少构建依赖且允许联网时可加 `--online`。保持技能目录可用。随后按实际来源选择初始化命令，在线取数需另有授权。只展示与用户请求相关的结果。
 
 | 已确认的来源 | 命令 |
 | --- | --- |
@@ -106,7 +77,7 @@
 | 用户主动指定使用已加载的牙牙缓存 | `./idolcut members refresh --yaya-cache` |
 
 - 不带来源的 `find` 只查本地。命中后不访问任何外部来源。`refresh` 不带来源时只读项目的离线快照。已有库更新受阻则保留原库，不因缺一个成员要求用户安装牙牙消息。更新后仍无结果就说明无法确认，不扩大任务范围。
-- 提交前校验格式、ID、时间和已有 ID 覆盖情况。旧快照、重复 ID、缺少旧 ID 或写入异常均停止，事务回滚。原始名册没有上游时间时记录导入时间。刷新只更新成员库，配色、创意、已处理场次和复核进度保持不变。按成员 ID 核实 `./idolcut profile`，新成员用 `./idolcut member 姓名` 打开 24 色色卡点选。
+- 提交前校验格式、ID、时间和已有 ID 覆盖情况。旧快照、重复 ID、缺少旧 ID 或写入异常均停止，事务回滚。原始名册没有上游时间时记录导入时间。刷新只更新成员库，配色、创意、已处理场次和复核进度保持不变。按成员 ID 核实 `./idolcut profile`，新成员用 `./idolcut member 姓名` 打开色卡点选。
 - `./idolcut members import 完整快照.json` 可离线建库或更新。只有逐个确认确实应移除的 ID 后才附加 `--allow-removed ID,ID`，实际缺失集合必须完全相同。`./idolcut members sync` 仅在用户明确选择时读取本机缓存，缓存不存在时沿用本地名册或内置快照。查回放时若尚未建库，有内置快照的项目只在内存中解析。
 - 旧版模板项目若没有上述命令，按[升级已有项目](project.md#升级已有项目)更新名册工具并重新构建，保留本机回放实现。
 

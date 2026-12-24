@@ -744,8 +744,9 @@ pub fn analyzed(
     if let Some((keywords, notify)) = display {
         data["keywords"] = keywords;
         if notify {
-            data["notice"] =
-                json!("关键词线索仅供定位，请按原片时间回听并检查画面，逐条核对语境。");
+            data["notice"] = json!(
+                "关键词线索仅供定位。视频核对原声和可见内容，电台只凭原声与上下文。另查标题、字幕、封面及后期图文的剪后含义。"
+            );
         }
     }
     data["scope"] = json!("transcript_only");

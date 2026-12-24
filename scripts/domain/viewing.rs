@@ -4,6 +4,61 @@
 use vstd::prelude::*;
 pub type Span = (i64, i64);
 
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r.is_ok()==(radio || stream.is_some()),
+    r.is_ok() ==> r.unwrap()==(if radio {None} else {stream})))]
+pub fn camera(radio: bool, stream: Option<usize>) -> Result<Option<usize>, &'static str> {
+    if radio {
+        Ok(None)
+    } else if stream.is_some() {
+        Ok(stream)
+    } else {
+        Err("视频缺少画面")
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r==(if frames==0 {text@.len()==0} else {video && detailed})))]
+pub fn picture(video: bool, frames: usize, text: &str, detailed: bool) -> bool {
+    if frames == 0 {
+        text.is_empty()
+    } else {
+        video && detailed
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==
+    ((mode@=="radio"@ && kind@=="电台"@) || (mode@=="live"@ && kind@=="视频"@))))]
+pub fn matches_recording(mode: &str, kind: &str) -> bool {
+    (mode == "radio" && kind == "电台") || (mode == "live" && kind == "视频")
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r == if video { (1u32,480u32) } else { (0u32,0u32) }))]
+pub fn sampling(video: bool) -> (u32, u32) {
+    if video { (1, 480) } else { (0, 0) }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r.0@ == "frames"@, r.1@ == "audio"@,
+    r.2.is_some() == (cursor@.len() > 0),
+    r.2.is_some() ==> r.2.unwrap()@ == cursor@))]
+pub fn video_options(cursor: &str) -> (&'static str, &'static str, Option<&str>) {
+    let page = if cursor.is_empty() {
+        None
+    } else {
+        Some(cursor)
+    };
+    ("frames", "audio", page)
+}
+
+// Preview sampling is independent of the evidence cadence of a full watch.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r == if detail { (12u32,1080u32) } else { (4u32,720u32) }))]
+pub fn review_sampling(detail: bool) -> (u32, u32) {
+    if detail { (12, 1080) } else { (4, 720) }
+}
+
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r@==if radio{"电台"@}else{"视频"@}))]
 pub fn recording_kind(radio: bool) -> &'static str {
     if radio { "电台" } else { "视频" }
@@ -395,18 +450,75 @@ pub fn track(start: i64, len: i64, d: i64, tolerance: i64) -> bool {
         && delta <= tolerance as i128
 }
 
+// Only original video may have a short picture-only suffix. Keep the
+// original head/overrun tolerance and reject a large relative loss.
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
-    r.is_some()==(0<=ask.0<=edge<ask.1<=end && ask.0+actual>edge && 0<bytes<=cap),
+    r.is_some()==(len>0 && d>0 && -25000000<=start<=25000000 &&
+        0<start+len && d-250000000<=start+len<d-25000000 &&
+        (d-start-len)*100<=d),
+    r.is_some() ==> r.unwrap()==start+len && 0<r.unwrap()<d))]
+pub fn short_audio_end(start: i64, len: i64, d: i64) -> Option<i64> {
+    let end = start.checked_add(len)?;
+    if !track(start, len, d, 250_000_000)
+        || !(-25_000_000..=25_000_000).contains(&start)
+        || end <= 0
+        || d - end <= 25_000_000
+        || (d - end) as i128 * 100 > d as i128
+    {
+        return None;
+    }
+    Some(end)
+}
+
+// Radio is addressed in original seek coordinates. No container end or
+// camera timestamp participates in deciding which samples need review.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r.is_some()==(origin<=first && len>0 && first-origin+len<=i64::MAX),
+    r.is_some() ==> r.unwrap().0==first-origin && r.unwrap().1==first-origin+len &&
+        0<=r.unwrap().0<r.unwrap().1))]
+pub fn radio_span(origin: i64, first: i64, len: i64) -> Option<Span> {
+    if first < origin || len <= 0 {
+        return None;
+    }
+    let start = first.checked_sub(origin)?;
+    Some((start, start.checked_add(len)?))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r.is_some()==(0<=bounds.0<=span.0<span.1<=bounds.1),
+    r.is_some() ==> r.unwrap().0==span.0-bounds.0 && r.unwrap().1==span.1-bounds.0 &&
+        inside(r.unwrap(), (bounds.1-bounds.0) as i64)))]
+pub fn relative(bounds: Span, span: Span) -> Option<Span> {
+    if bounds.0 < 0 || span.0 < bounds.0 || span.0 >= span.1 || span.1 > bounds.1 {
+        return None;
+    }
+    Some((span.0 - bounds.0, span.1 - bounds.0))
+}
+
+// Request the last whole 16 kHz sample too. measured() still caps coverage
+// at both the decoded length and the original requested end.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r.is_some() ==> 0<len<=r.unwrap()<len+62500 && r.unwrap()%62500==0,
+    0<len<=i64::MAX-62499 ==> r.is_some()))]
+pub fn listen_length(len: i64) -> Option<i64> {
+    if len <= 0 {
+        return None;
+    }
+    let n = len.checked_add(62_499)?;
+    Some(n - n % 62_500)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r.is_some()==(0<=ask.0<=edge<ask.1<=end && ask.0+actual>edge && 0<bytes),
     r.is_some() ==> r.unwrap().0==ask.0 && edge<r.unwrap().1<=ask.1 && r.unwrap().1<=ask.0+actual &&
         (r.unwrap().1==ask.1 || r.unwrap().1==ask.0+actual)))]
-pub fn measured(ask: Span, edge: i64, end: i64, actual: i64, bytes: u64, cap: u64) -> Option<Span> {
+pub fn measured(ask: Span, edge: i64, end: i64, actual: i64, bytes: u64) -> Option<Span> {
     if ask.0 < 0
         || ask.0 > edge
         || edge >= ask.1
         || ask.1 > end
         || actual <= edge - ask.0
         || bytes == 0
-        || bytes > cap
     {
         return None;
     }
@@ -472,7 +584,7 @@ verus! {
 
 // Require ordered observations (overlap is fine). The result includes the
 // unobserved tail. Empty input never certifies a nonempty recording.
-#[cfg_attr(verus_keep_ghost, verifier::rlimit(48))]
+#[cfg_attr(verus_keep_ghost, verifier::rlimit(120))]
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
     r.is_some()==ordered(xs@,d),
     r.is_some() ==> (r.unwrap().len()==0)==full(xs@,d),
@@ -626,21 +738,13 @@ pub fn covered(xs: &[Span], d: i64, active: bool, blocked: bool) -> bool {
 
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
     r.is_some()==(0<=edge<end && cap>0),
-    r.is_some() ==> inside(r.unwrap(),end) && r.unwrap().0<=edge<r.unwrap().1 &&
-        r.unwrap().1-r.unwrap().0<=cap &&
-        (cap>=11000000000 && edge>=10000000000 ==> edge-r.unwrap().0==10000000000) &&
-        (cap<11000000000 ==> edge-r.unwrap().0<=cap/2)))]
+    r.is_some() ==> inside(r.unwrap(),end) && r.unwrap().0==edge &&
+        r.unwrap().1==(if cap<end-edge {edge+cap} else {end as int})))]
 pub fn window(edge: i64, end: i64, cap: i64) -> Option<Span> {
     if edge < 0 || edge >= end || cap <= 0 {
         return None;
     }
-    let overlap = if cap >= 11_000_000_000 {
-        10_000_000_000
-    } else {
-        cap / 2
-    };
-    let start = if edge > overlap { edge - overlap } else { 0 };
-    Some((start, if cap < end - start { start + cap } else { end }))
+    Some((edge, if cap < end - edge { edge + cap } else { end }))
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
@@ -731,6 +835,7 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy)]
 pub struct Request<'a> {
+    pub frames_only: bool,
     pub source: &'a str,
     pub cursor: &'a str,
     pub range: Span,
@@ -742,14 +847,15 @@ pub struct Request<'a> {
 verus! {
     pub open spec fn same(a:Request,b:Request)->bool{
         a.source@==b.source@ && a.cursor@==b.cursor@ && a.range==b.range &&
-            a.fps==b.fps && a.resolution==b.resolution && a.video==b.video
+            a.fps==b.fps && a.resolution==b.resolution && a.video==b.video && a.frames_only==b.frames_only
     }
 }
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
     r==(same(expected,got) && got.source@.len()>0 && inside(got.range,length)
         && got.range.1-got.range.0<=10800000000000 && (!got.video || got.fps>0 && got.resolution>0)
         && (next.len()==0 || (forall|i:int| 0<=i<seen.len() ==> #[trigger] seen[i]@!=next@))
-        && seen.len()<4096 && (audio>0 || got.video && frames>0) && (got.video || frames==0 && next.len()==0))))]
+        && seen.len()<4096 && (audio>0 || got.video && frames>0) && (got.video || frames==0)
+        && (!got.frames_only || got.video && audio==0 && got.fps==2))))]
 pub fn page(
     expected: Request<'_>,
     got: Request<'_>,
@@ -767,6 +873,8 @@ pub fn page(
         && expected.fps == got.fps
         && expected.resolution == got.resolution
         && expected.video == got.video
+        && expected.frames_only == got.frames_only
+        && (!got.frames_only || got.video && audio == 0 && got.fps == 2)
         && 0 <= got.range.0
         && got.range.0 < got.range.1
         && got.range.1 <= length
@@ -775,7 +883,261 @@ pub fn page(
         && (next.is_empty() || super::boundary::fresh(seen, next))
         && seen.len() < 4096
         && (audio > 0 || got.video && frames > 0)
-        && (got.video || frames == 0 && next.is_empty())
+        && (got.video || frames == 0)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r == if overview {144u32} else {224u32}))]
+pub fn hybrid_resolution(overview: bool) -> u32 {
+    if overview { 144 } else { 224 }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r == (eligible && complete && rows==read && matches_digest && summarized)))]
+pub fn text_ready(
+    eligible: bool,
+    complete: bool,
+    rows: usize,
+    read: usize,
+    matches_digest: bool,
+    summarized: bool,
+) -> bool {
+    eligible && complete && rows == read && matches_digest && summarized
+}
+
+// Mode and media type are distinct. Null visual coverage on a radio is
+// intentional. No transcript or DSP flag can substitute for a reviewed span.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r==(checked && idle && if hybrid {
+        text && features && resolved && focused && (if video {visual} else {!visual})
+    } else {continuous})))]
+pub fn library_gate(
+    (hybrid, video): (bool, bool),
+    (checked, idle): (bool, bool),
+    (text, features, visual): (bool, bool, bool),
+    (resolved, focused): (bool, bool),
+    continuous: bool,
+) -> bool {
+    checked
+        && idle
+        && if hybrid {
+            text && features && resolved && focused && video == visual
+        } else {
+            continuous
+        }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r == (if silent {video && overview && !audio && !production} else {audio && (!production || original)})))]
+pub fn role(
+    video: bool,
+    overview: bool,
+    silent: bool,
+    audio: bool,
+    production: bool,
+    original: bool,
+) -> bool {
+    if silent {
+        video && overview && !audio && !production
+    } else {
+        audio && (!production || original)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r == (0<duration && duration<=actual<duration+1000000 && bytes>0 && bytes<=500000000 &&
+        count>0 && (count-1)*1000000000<duration<=count*1000000000)))]
+pub fn silent_grid(duration: i64, actual: i64, bytes: u64, count: usize) -> bool {
+    duration > 0
+        && actual >= duration
+        && actual - duration < 1_000_000
+        && bytes > 0
+        && bytes <= fallback_bytes()
+        && count > 0
+        && (count as i128 - 1) * 1_000_000_000 < duration as i128
+        && duration as i128 <= count as i128 * 1_000_000_000
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r.is_some()==(0<=bounds.0<bounds.1 && start<end && start*62500<bounds.1 && end*62500>bounds.0),
+    r.is_some() ==> bounds.0<=r.unwrap().0<r.unwrap().1<=bounds.1 &&
+      r.unwrap().0==(if start*62500<bounds.0 {bounds.0 as int} else {start*62500}) &&
+      r.unwrap().1==(if end*62500>bounds.1 {bounds.1 as int} else {end*62500})))]
+pub fn pcm_span(start: u64, end: u64, bounds: Span) -> Option<Span> {
+    let a = start as i128 * 62500;
+    let b = end as i128 * 62500;
+    if bounds.0 < 0
+        || bounds.0 >= bounds.1
+        || start >= end
+        || a >= bounds.1 as i128
+        || b <= bounds.0 as i128
+    {
+        return None;
+    }
+    Some((
+        if a < bounds.0 as i128 {
+            bounds.0
+        } else {
+            a as i64
+        },
+        if b > bounds.1 as i128 {
+            bounds.1
+        } else {
+            b as i64
+        },
+    ))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r== (paging && !last && same && 0<previous<=now && now-previous<=300)))]
+pub fn paging_light(paging: bool, last: bool, same: bool, previous: i64, now: i64) -> bool {
+    paging && !last && same && previous > 0 && previous <= now && now - previous <= 300
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r == (0<=index && index*1000000==pts && pts<end &&
+         length==(if end-pts<1000000 {end-pts} else {1000000int})),
+    r ==> 0<length<=1000000 && pts+length<=end &&
+      (pts+length==end || pts+length==(index+1)*1000000)))]
+pub fn silent_packet(index: usize, pts: i64, length: i64, end: i64) -> bool {
+    if pts < 0 || index as i128 * 1_000_000 != pts as i128 || pts >= end {
+        return false;
+    }
+    length == (end - pts).min(1_000_000)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    // Each incremental page has the very same grid predicate as a full
+    // replay of the concatenation, including a short final sampling cell.
+    spec fn on_grid(xs:Seq<i64>,offset:int,end:int,i:int)->bool{
+        xs[i] as int==(offset+i)*5000000000 && (xs[i] as int)<end
+    }
+    spec fn grid(xs:Seq<i64>,offset:int,end:int)->bool{
+        forall|i:int|0<=i<xs.len() ==> #[trigger] on_grid(xs,offset,end,i)
+    }
+    proof fn page_equivalence(prefix:Seq<i64>,part:Seq<i64>,end:int)
+        ensures grid(prefix+part,0,end)==(grid(prefix,0,end) && grid(part,prefix.len() as int,end))
+    {
+        let all=prefix+part;
+        let n=prefix.len() as int;
+        if grid(all,0,end){
+            assert forall|i:int|0<=i<prefix.len() implies #[trigger] on_grid(prefix,0,end,i) by {
+                assert(on_grid(all,0,end,i));
+                assert(all[i]==prefix[i]);
+            }
+            assert forall|i:int|0<=i<part.len() implies #[trigger] on_grid(part,n,end,i) by {
+                assert(on_grid(all,0,end,n+i));
+                assert(all[n+i]==part[i]);
+            }
+        }
+        if grid(prefix,0,end) && grid(part,n,end){
+            assert forall|i:int|0<=i<all.len() implies #[trigger] on_grid(all,0,end,i) by {
+                if i<n{
+                    assert(on_grid(prefix,0,end,i));
+                    assert(all[i]==prefix[i]);
+                }else{
+                    assert(on_grid(part,n,end,i-n));
+                    assert(all[i]==part[i-n]);
+                }
+            }
+        }
+    }
+    proof fn resume_sequence(base:int,gs:Seq<i64>,i:int)
+        requires 0<=i<gs.len(), gs[0]==base+1,
+          forall|j:int|0<j<gs.len() ==> (#[trigger] gs[j])==gs[j-1]+1
+        ensures gs[i]==base+i+1
+        decreases i
+    {
+        if i>0{resume_sequence(base,gs,i-1);}
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r == (0<previous<9223372036854775807 && next==previous+1 && same_head && linked && !terminal)))]
+pub fn delta(previous: i64, next: i64, same_head: bool, linked: bool, terminal: bool) -> bool {
+    previous > 0 && previous < i64::MAX && next == previous + 1 && same_head && linked && !terminal
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r == (0<=part.0<part.1<=duration && 0<=span.0<=part.0 && part.1<=span.1<=duration &&
+        (span.0==0 || span.0<part.0) && (span.1==duration || part.1<span.1))))]
+pub fn contextual(part: Span, span: Span, duration: i64) -> bool {
+    0 <= part.0
+        && part.0 < part.1
+        && part.1 <= duration
+        && 0 <= span.0
+        && span.0 <= part.0
+        && part.1 <= span.1
+        && span.1 <= duration
+        && (span.0 == 0 || span.0 < part.0)
+        && (span.1 == duration || part.1 < span.1)
+}
+
+// The token binds the exact batch and its committed prefix. On a fresh
+// generation no prefix may be skipped. Never count a failed page.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r == (0 < base <= current && 0 < total <= 4096 &&
+        current == base + prefix && prefix <= total && (prefix == 0 || same_batch))))]
+pub fn batch_prefix(
+    base: i64,
+    current: i64,
+    prefix: usize,
+    total: usize,
+    same_batch: bool,
+) -> bool {
+    base > 0
+        && current >= base
+        && total > 0
+        && total <= 4096
+        && prefix <= total
+        && current - base == prefix as i64
+        && (prefix == 0 || same_batch)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r == (video && paging && !last && same && 0<previous<=now && now-previous<=300)))]
+pub fn light(video: bool, paging: bool, last: bool, same: bool, previous: i64, now: i64) -> bool {
+    video && paging && !last && same && 0 < previous && previous <= now && now - previous <= 300
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r == (prior<=2160 && frames.len()>0 && prior+frames.len()<=2160 && 0<end<=10800000000000 &&
+        (forall|j:int|0<=j<frames.len() ==> (#[trigger] frames[j])==(prior+j)*5000000000<end)
+        && (terminal == ((prior+frames.len())*5000000000>=end)))))]
+pub fn grid_page(prior: usize, frames: &[i64], end: i64, terminal: bool) -> bool {
+    if prior > 2160
+        || frames.is_empty()
+        || frames.len() > 2160 - prior
+        || end <= 0
+        || end > native_window_ns()
+    {
+        return false;
+    }
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost,verus_spec(invariant
+        i<=frames.len(),0<frames.len(),prior+frames.len()<=2160,0<end<=10800000000000,
+        forall|j:int|0<=j<i ==> (#[trigger] frames[j])==(prior+j)*5000000000<end,
+        decreases frames.len()-i))]
+    while i < frames.len() {
+        if frames[i] != (prior + i) as i64 * 5_000_000_000 || frames[i] >= end {
+            return false;
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(i == frames.len());
+        assert(prior <= 2160);
+        assert(forall|j:int|0<=j<frames.len() ==> (#[trigger] frames[j])==(prior+j)*5000000000<end);
+        assert((prior+i) as i64 == prior+frames.len());
+    }
+    let filled = (prior + i) as i64 * 5_000_000_000;
+    if terminal {
+        filled >= end
+    } else {
+        filled < end
+    }
 }
 
 // A terminal cursor alone proves nothing. Returned audio and the agent's
@@ -807,6 +1169,46 @@ pub fn close(
         return None;
     }
     Some(result)
+}
+
+// A page ending past the observed audio track must still cover the full
+// picture window. Never add a synthetic audio span to the evidence.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r.is_some() ==> inside(r.unwrap(),d) && terminal && frames>0 &&
+        r.unwrap().0==piece.0+ask.0 && r.unwrap().1==piece.0+ask.1 &&
+        0<end<r.unwrap().1 && d-end<=250000000 && (d-end)*100<=d &&
+        full(media.1@,(ask.1-ask.0) as i64) &&
+        (forall|t:int| 0<=t<end-r.unwrap().0 ==> #[trigger] hit(media.0@,t)) &&
+        (forall|i:int| 0<=i<media.0.len() ==>
+            (#[trigger] media.0@[i]).1<=end-r.unwrap().0)))]
+pub fn close_short_audio(
+    piece: Span,
+    ask: Span,
+    d: i64,
+    end: i64,
+    terminal: bool,
+    frames: usize,
+    media: (&[Span], &[Span]),
+) -> Option<Span> {
+    let span = project(piece, ask, d)?;
+    if !terminal
+        || frames == 0
+        || end <= 0
+        || end >= span.1
+        || d - end > 250_000_000
+        || (d - end) as i128 * 100 > d as i128
+        || !gaps(media.1, ask.1 - ask.0)?.is_empty()
+    {
+        return None;
+    }
+    if end <= span.0 {
+        if !media.0.is_empty() {
+            return None;
+        }
+    } else if !gaps(media.0, end - span.0)?.is_empty() {
+        return None;
+    }
+    Some(span)
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==(a@==b@)))]
@@ -989,6 +1391,102 @@ pub fn sampled(frames: &[i64], end: i64) -> bool {
         i += 1;
     }
     end - last <= 2_000_000_000
+}
+
+// Long native overview requests return exact grid timestamps. Require every
+// position, including the last partial interval.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r ==> frames.len()>0 && 0<end<=10800000000000 &&
+        frames.len()*5000000000>=end &&
+        forall|j:int| 0<=j<frames.len() ==> (#[trigger] frames[j])==j*5000000000<end))]
+pub fn overview_grid(frames: &[i64], end: i64) -> bool {
+    if frames.is_empty() || frames.len() > 2160 || end <= 0 || end > native_window_ns() {
+        return false;
+    }
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost,verus_spec(invariant
+        i<=frames.len()<=2160, 0<end<=10800000000000,
+        forall|j:int| 0<=j<i ==> (#[trigger] frames[j])==j*5000000000<end,
+        decreases frames.len()-i))]
+    while i < frames.len() {
+        if frames[i] != i as i64 * 5_000_000_000 || frames[i] >= end {
+            return false;
+        }
+        i += 1;
+    }
+    i as i64 * 5_000_000_000 >= end
+}
+
+// Editorial guidance for the whole reviewed span. It never limits the
+// candidate ledger or rejects an explicit selection.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r.is_some() == (0 <= bounds.0 < bounds.1),
+    r.is_some() ==> r.unwrap().0 == bounds.1 - bounds.0 &&
+        r.unwrap().1 == 2 && r.unwrap().2 == 3))]
+pub fn selection_pace(bounds: Span) -> Option<(i64, u32, u32)> {
+    if bounds.0 < 0 || bounds.1 <= bounds.0 {
+        return None;
+    }
+    Some((bounds.1 - bounds.0, 2, 3))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==10800000000000))]
+pub fn native_window_ns() -> i64 {
+    10_800_000_000_000
+}
+
+// Only used after an explicit file-size rejection. Never a preflight limit.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==500000000))]
+pub fn fallback_bytes() -> u64 {
+    500_000_000
+}
+
+// Keep room for container overhead, preserve audio and bound the video
+// budget. A poor or missing bitrate estimate never bypasses the size check.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r.is_some() ==> d>0 && audio>0 && 240000<=r.unwrap()<=650000 &&
+        r.unwrap() as int + audio <= 3800000000000000000int / (d as int)))]
+pub fn proxy_bitrate(d: i64, audio: u64) -> Option<u64> {
+    if d <= 0 || audio == 0 {
+        return None;
+    }
+    let available = (3_800_000_000_000_000_000u64 / d as u64).checked_sub(audio)?;
+    if available < 240_000 {
+        return None;
+    }
+    Some(available.min(650_000))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r==(0<d<=actual && actual-d<100000000 && 0<bytes<=500000000 &&
+        same_audio && same_start)))]
+pub fn whole_proxy(d: i64, actual: i64, bytes: u64, same_audio: bool, same_start: bool) -> bool {
+    d > 0
+        && actual >= d
+        && actual - d < 100_000_000
+        && bytes > 0
+        && bytes <= fallback_bytes()
+        && same_audio
+        && same_start
+}
+
+// Start with at least two pieces and leave headroom for variable bitrate.
+// Each retry strictly shrinks. Do not loop on sub-second rejections.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r.is_some() ==> 1000000000<=r.unwrap()<duration,
+    duration>=2000000000 && 0<bytes<=1000000000 ==> r.is_some()))]
+pub fn rejected_span(duration: i64, bytes: u64) -> Option<i64> {
+    if duration < 2_000_000_000 || bytes == 0 {
+        return None;
+    }
+    let count = (1 + (bytes - 1) / fallback_bytes()).max(2);
+    let size = 1 + (duration as u64 - 1) / count;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert((duration-1) / (count as int) < duration-1) by(nonlinear_arith)
+            requires duration >= 2000000000, count >= 2;
+    }
+    Some((size as i64).max(1_000_000_000))
 }
 
 #[cfg(verus_keep_ghost)]

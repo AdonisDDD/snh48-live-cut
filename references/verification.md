@@ -10,6 +10,48 @@ verus --no-cheating --crate-type lib --out-dir .tmp scripts/domain/mod.rs
 
 开发验证使用形式化证明。既有测试源码只留作静态盘点，不新增、改写、运行或借用，禁止自动化测试、回环、合成媒体和归档流程验收。独立列出一般性证明、有限范围命题、固定命题、外部条件与缺口。编译、格式、静态检查和清单核对分别报告。
 
+### 工作流参数的证明范围
+
+[工作流](workflow.md)描述 Agent 的变量和调用顺序。以下各项是生产函数的性质。下文历史契约里的数字用于说明证明边界，不能用作 Agent 默认参数或配置模板。
+
+| 生产函数 | 调用点和保证 |
+| --- | --- |
+| [viewing](../scripts/domain/viewing.rs) 的 sampling、video_options、hybrid_resolution、overview_grid、grid_page | [Window::request 与 Request::video_args](../templates/project/live/src/watch.rs) 生成纯画面概览、原片联合精看或电台原声请求。纯画面页拒绝音频、审听和跨模式游标。逐页补齐概览网格，结窗复核全序列。电台页须有原声且无帧。新增精看帧率校验、宿主时间戳和实际观察另核 |
+| viewing::text_ready、contextual、merge、paging_light、checkpoint、persisted | 两类节目均核对全文完成状态、行数、摘要及通读说明。精审窗平移到有效轨道，逐段验证包含上下文或到达节目边界。续页需同身份和登记版本、非末页且在有效期内。首次、身份异常、中断恢复和结束核验完整摘要，正式制作由 eligible 重新核验来源。相同文件身份不能证明内容相同。期间检测依赖文件系统如实更新设备、inode、大小、纳秒修改和状态变化时间。恢复前应调用 status，不能凭同一时限推断进程未中断 |
+| viewing::silent_grid、silent_packet、role、pcm_span | [媒体准备](../templates/project/live/src/watchmedia.rs)核对无声副本单一视频轨、时间、大小和逐包网格，尾包止于原片终点向上取整的微秒。副本不能进入精审或制作。[声音分析](../templates/project/live/src/watchaudio.rs)按解码样本序号投影纳秒并与登记音轨求交。证明覆盖整数关系和用途条件。FFmpeg 方向、色彩、选帧、重采样、补静音、探测与流复制依赖实际输出。时间网格不保证保留网格间的动作 |
+| viewing::page_equivalence、resume_sequence、delta、batch_prefix | 证明新增网格与前缀拼接等价、连续代次的索引关系、头和摘要衔接以及同批重试条件。普通页读最近累计值，按新游标唯一约束追加 watch_delta，事务内核对代次并回读。恢复、异常和结窗按代次重建，逐页检查父摘要、累计值和完整请求，再回放对应窗口。常规翻页暂信已回读的前缀和 SQLite 唯一约束，历史记录损坏检测可延至复验。哈希实现、数据库隔离与持久性、宿主循环及真实观察均属外部前提 |
+| viewing::library_gate、close、close_short_audio | 混合建库须全文、特征、疑点处置和全部候选原生精审通过，视频另须概览，电台不得计入画面。首次建库重新核对同源全文和声音缓存。声音特征、转录、观看页、精审及成片复审分别留证。门槛证明以实际传入的布尔值和区间为条件，不证明转录语义、声学分类、候选召回、人工标注或成片主观质量 |
+
+断点格式更新后，独立断点头、封存窗口摘要、损坏前缀隔离、声音缓存重建、识别分段和特征块共用、精看采样、疑点累计与转录发布顺序均待专项形式化核证。普通续页暂信已回读的前缀；同会话的短期查询可复用已核身份。会话标识和续页凭据无法证明执行过程从未中断。恢复必须先查状态。数据库持久性、文件同步、原生返回和人的内容判断属于外部前提。
+| viewing::review_sampling | [preview::native_review](../templates/project/live/src/preview.rs) 按完整复审或局部精看选择帧率和分辨率。电台原声不传画面参数。实际观看和主观质量由 Agent 判断 |
+| [story::art_guide](../scripts/domain/story.rs) | [plan::authoring](../templates/project/live/src/plan.rs) 供 select 和 plan show 读取。题图校验使用相同画区，heading 读取同一字数上限。强度选择对应严格递增的峰值上限。回执独立于方案签名 |
+| [art::chapters、check](../scripts/domain/art.rs) | [模板能力解析](../scripts/render/scene.rs)供草稿、预检与渲染共用。按节目类型、方向和章节登记决定是否可用、允许明确不分章或要求逐章配图。验证四项只在 art 内出现，必填数组不能省略，已启用的电台章节区分缺失、null 和非空数组。检查竖屏每章有图形字符串。内容另经 story、vector、cues 和 emphasis 校验 |
+| [viewing::camera、picture、matches_recording](../scripts/domain/viewing.rs) | [观看探测](../templates/project/live/src/watchmedia.rs)依登记类型选择轨道。电台忽略视频流，视频必须有有效画面。无帧页只接受空画面记录。整条试剪须与登记类型匹配 |
+| [viewing::radio_span、relative、listen_length](../scripts/domain/viewing.rs) | 电台从原声音轨起点减去文件起点，终点只加音轨时长，拒绝负偏移、非正时长或溢出。审听区间平移到轨内后由 gaps 和 covered 检查，project 把缺口投回原片。候选沿用同一边界，预检和渲染共用音轨终点。请求解码时向上对齐到采样边界，measured 按原请求和实际解码长度取短。时间戳、流选择、解码输出和实际听取属于外部观测 |
+| [viewing::native_window_ns、window、rejected_span](../scripts/domain/viewing.rs) | 概览整文件交宿主，电台默认仅传精审区间。时间窗口从缺口起点连续前进。旧电台连续模式文件过大被拒时，备选片长严格缩短且有下界，实测文件大小后决定是否再缩短。电台空白画面 MP4 按原声计时。宿主传输和报错、解码、画质与实际审阅另核 |
+| [viewing::proxy_bitrate、whole_proxy](../scripts/domain/viewing.rs) | 视频原片超限后由 [whole_video](../templates/project/live/src/watchmedia.rs) 生成单个观看副本。证明返回的视频码率满足上下界且与原声估计码率之和不超过时长预算。验收同时要求实际大小合规、覆盖全长、末尾取整不足一帧、两轨起点相同和原声包核对通过。音频包摘要与时间戳由 ffprobe 获取，编码、探测、摘要比较、视觉质量、工具接收和实际审听另核。副本随临时观看文件登记，剪辑仍以原片为准 |
+| [art::format、scene_name、video_fields、preview_allowed](../scripts/domain/art.rs) | [版式](../scripts/render/scene.rs)依据节目类型和旋转后的方向选择。横屏不继承竖屏默认设计，电台拒绝选帧和视频区字段。仅竖屏可试排固定版式或按指纹复现。wire::story 限制试样键，不能将角色试样作为已固定竖屏稿复现 |
+| [art::registry、invalid_reaction、compatible、separated](../scripts/domain/art.rs) | [Features::check](../scripts/render/chapters.rs) 逐项核对登记名、通道、效果、事件形状、强度、起点顺序和连续原声区间。失败返回首个无效下标。任意两个同通道事件不重叠，异通道无需等前一项结束 |
+| [art::weight、first_visible、compose](../scripts/domain/art.rs) | 空间叠放按登记顺序，每个部件选首个正权重，未命中为零。左闭右开，遮盖部件全强度，其余按进出透明度和整数强度计算。封面或视频返回空向量。角色注册、实际绘制、JSON 投影、场次读取和语义复审另核 |
+
+制作时，[方案保存](../templates/project/live/src/plan.rs)核对待处理区间，[本地导出](../templates/project/live/src/local.rs)核对本次选中条目，[直发](../templates/project/live/src/pipeline.rs)在锁定范围前核对待制项。实际候选预览和[最终渲染](../scripts/render/mod.rs)再次按当时的版式执行同一检查。无候选的设计示意不提供审听证据。以上为生产调用点核对，Verus 覆盖所列领域函数，调用层的输入读取和副作用需单独核实。
+
+| 生产函数 | 调用点和保证 |
+| --- | --- |
+| [submission_zone、copyright_choice](../scripts/domain/mod.rs) | [posting::config / options](../templates/project/live/src/posting.rs) 对缺省和一致的旧分区得到相同结果，拒绝冲突。仅识别支持的版权选项。Serde 层另拒绝非整数旧分区。旧快照仍由原回执读取 |
+| [season::suggested_title](../scripts/domain/season.rs) | [control::route](../templates/project/live/src/control.rs) 将原成员名和固定后缀拼成查找提示。目标绑定仍走 default_target 和实际查集 |
+
+独立名册安装复用 `editing::same_bytes` 核对已有程序。链接、权限、文件写入、编译器与外部进程结果属于环境观测。安装器初始配置、分发器对文档字面量的筛查、Serde 编解码、宿主工具参数传递和实际审听不计入上述证明。人工审查仍须核对固定值是否从其他文字、模板或外部文件进入调用。
+
+### 分镜与成片创作复审
+
+[director::in_shot](../scripts/domain/director.rs) 对已投影的方案事件核对区间相交和时点归属。恰好在边界开始的事件归后镜，跨镜的发言、表情会关联所有相交镜头。复审材料从制作方案提取引用，不要求另填一份动效时间。引用说明计划，实际显示仍需核对成片。
+
+- [director::check、coverage、reviewed_coverage](../scripts/domain/director.rs) 对实际剪段逐组校验。意图、观察、作用与处理文字含非空白字符。每段首镜对准段首，段内原片纳秒严格递增，以后继起点或段末为排他终点。证明每段内任一时刻唯一归属一镜。复审通过推出原分镜有效，且每镜同位置、同原片时间有实际观察字段。允许整段一镜，无重音或重点词数量要求。
+- [clock::first_visible](../scripts/domain/clock.rs) 在有效帧时钟上返回首个命中镜头区间的帧或无命中，沿用原 visible 契约。[shot_frames](../scripts/render/mod.rs) 用正式渲染的分段取整、frame 和 extend 计算成片位置。[director::sample](../scripts/domain/director.rs) 只在非空且不越界的帧区间取中间帧。报告使用成片帧率和帧数。时间投影、媒体探测、实际取帧和文件读写在证明边界外。
+- [signature::edited_storyboard](../scripts/domain/signature.rs) 证明替换分镜会改变送入编码器的字段序列。[director::accept](../scripts/domain/director.rs) 等价于非空绑定匹配、明确通过、整条观察齐全及逐镜检查成功。[复审入口](../templates/project/live/src/preview.rs) 以当前目录或换片任务、剪点、分镜、视频与封面摘要计算绑定。本地登记、正式封存、投稿重核和换片资格复用此检查。旧稿不补写复审。实际 JSON 解析、摘要和文件身份是外部观测。
+- [director::pending_review](../scripts/domain/director.rs) 要求当前直发待审版本、阶段、范围均匹配，且未锁定、没有活动提交尝试和稿件。制作回执和待审版本同事务保存，跳过项不登记。新渲染交回 Agent，原版已锁定续跑仍走 delivery::resume_direct。换片通过后同事务登记复审记录和许可依据。核对这些生产调用点不等于证明 SQLite、网络、外部命令或 Agent 已真实听看。内容判断、叙事效果和用户授权仍须独立核实。
+
 ### Clippy 检查
 
 各工具有独立的 Cargo 工作区。准备 Rust 1.100.1 和对应的 Clippy，在格式化后检查生产目标。转录工具另需按[媒体环境](project.md)设置 `SHERPA_ONNX_LIB_DIR`。
@@ -56,17 +98,17 @@ cargo +1.100.1 clippy --offline --locked --manifest-path scripts/uploader/Cargo.
 | U28 安装 | replace、retire、restore、recovery_safe | scripts/installer 的 upgrade::sync 和 rollback。只撤下已识别的旧模板，冲突时保留现场 |
 | U29 恢复动作 | queue_next、local_next、exit_code、readiness | control、local、reply、setup。业务阶段和检查结果映射到可行动作、退出码及分项就绪状态 |
 | U30 媒体断点 | playlist::parse、vod、measurements、within_seconds | media::playlist、verify_playlist、inspect。逐行分类后完整配对、累计时长并要求结束。对 ffprobe 数字串按纳秒精确比较，再按毫秒取整。分片缓存、分组及回收由工作项目验证 |
-| U31 字幕推进 | aligned、phrase_cursor、forward、phrase_in_row | progression::anchors、Painter::frame 和 caption。时间有效才作锚点，选取截至当前的最后一个短语。原片时间前进时游标不回退，整段落在同一行才换色 |
+| U31 字幕推进 | aligned、phrase_cursor、forward、phrase_in_row、dialogue_edges | progression::anchors、Painter::frame 和 caption。时间有效才作锚点，选取截至当前的最后一个短语。原片时间前进时游标不回退，整段落在同一行才换色。给定发言人和首末行标志，验证姓名和标点的确切文本。首行显示姓名及正文开括号，末行闭合，无发言人标签时不添加字符。身份读取、首末非空行判定及字形布局另验 |
 | U32 无描边 | fill_only | scene::check_ink 在实际绘制前读出独立文字层的 SVG 文本样式。至少有一个文字段，且每段有填色、无描边才通过 |
 | U33 人物叠化 | dissolve、extend | graph::connection 只接收人物流。每侧最多占相邻两段各自的三分之一，至少两帧。叠化中心位于原剪点，两侧补帧和重叠时长抵消 |
 | U34 标题限制 | at、title_hit、any_title_hit | titles::forbidden 在两组规范化字节上检查所有别名和位置。plan、render、posting、upload、replace 共用，字幕正文不进入标题匹配 |
 | U35 竖屏模板 | portrait_target、portrait_allowed | scene::verify_portrait。仅对已登记模板的竖屏视频产生校验结果。默认名称、单条选择、人物区和校准画面必须同时一致。基础校准覆盖封面、正片、题图区、字体与多行字幕。登记动效后附加十帧 Painter 渲染。实际日期、字幕、重音和本条题图不进入校准画面 |
 | U36 章节切换 | chapter_index、mixing::panel、story::select | chapters::story 和 chapter。开始时间包含在内，下一章起点归下一章。封面取原片选帧时间，首章之前的封面取第一张图 |
 | U37 重音幅度 | accent_peak、magnify、placement | caption。原始比例为 1000，三档上限为 1100、1180、1300。有效空间上限也约束实际比例，普通句和回落后比例均为 1000 |
-| U38 回弹时序 | motion_at、beat_ms、ease、ramp、bounce、pulse_order | Painter::frame。按发言与保留片段的交集过滤重音，未到起点或不在片段内时相位为零。短窗口按剩余时间折算到 0 至 450 毫秒，曲线在 180 毫秒达到峰值 |
+| U38 重音时序 | motion_at、beat_ms、ease、ramp、bounce、pulse_order、brief_hold、release_order | Painter::frame。未到起点或不在保留发言内时相位为零。短窗口上升后保持，任意两个有序采样相位不下降。长窗口峰值后单调回落，同一时刻不低于原曲线。固定版式指纹保留独立的参考相位，不传入成片 |
 | U39 进出场 | motion_at、entrance、ramp_ms、no_second_peak | Painter::frame。先按纳秒判断是否短于 400 毫秒。短句全亮，恰好 400 毫秒时前 80 毫秒不能全亮。独立一句的任意三个有序采样点，中间透明度不会同时低于两端。透明度为 40 至 1000 千分比，位移至多 8 像素 |
 | U40 排版边界 | fits、scale_limit、placement | caption。以实测字形到固定中心的外取整半径为输入，核对缩放和位移的合计边界，尺寸乘法使用宽整数 |
-| U41 章节与图层 | mix、reveal | story::frame、draw、reaction。交替权重相加为 1000，新图不提前出现。独立图层在区间外为零，完全遮盖的表情在区间内保持不透明 |
+| U41 章节与图层 | mix、reveal | story::frame、draw 和 art::compose。交替权重相加为 1000，新图不提前出现。独立图层在区间外为零，完全遮盖的部件在区间内保持不透明 |
 | U42 转场范围 | blend_tracks、half_cut_ms | mixing::plan 与 graph::overlay。始终排除底板，只有非连续视频才选择人物轨。按原片跳过时间选择单侧 100、150、200、250 或 300 毫秒 |
 | U43 帧数与音量 | overlap_frames、trim_db | mixing::plan 和 dynamics::measure_audio。按有理数帧率计算单侧目标帧数，实际长度再经 U33 约束。音量调整限制在 −6 至 +4 dB，短段、极安静或峰值过高时不增益 |
 | U44 重点词跨行 | plain、word_hits、select_hit、locate、stable_mark、mark_in_row | 去 LF 后列出全部重叠命中，按字节位置严格递增。未指定次序时要求唯一，指定时从一开始计数。拒绝起止落在 UTF-8 续字节上的命中。修订后重复词等次数换位也需重标。Visible::probe_row 计算与当前行的交集，字体布局仍需实测 |
@@ -80,7 +122,7 @@ cargo +1.100.1 clippy --offline --locked --manifest-path scripts/uploader/Cargo.
 | U52 合集单集身份 | episode_identity、edit_destination | replace::main 和 audit::edition。只接受正的单集编号。原目标不得漂移。独立稿后补合集需登记目标、核实当前 CID 并绑定公开单集编号。旧回执缺号时须另行对照 |
 | U53 方案归属 | plan_member、plan_scope、saved_plan、no_transfer | plan::plan_keys 只取 JSON 字符串。契约直接检查成员字节、非空场次字节和修订号。拒绝缺失、前导零、符号、空白、溢出和其他成员。保存后的同一组字段不可复用于其他成员、场次或修订号。平台 UID 仍按文本核对 |
 | U54 字幕时间插值 | gap_slots、gap_time、interpolate、emphasis_anchor、same_times | alignment::align。结果与锚点序列等长，保留已知时间，空位取相邻原锚点间的整数插值。对递增的非负区间保证前锚点 ≤ 结果 < 后锚点。重音选择不改变插值结果 |
-| U55 精确秒数 | parse_ns、cut、interval、listen、meter | plan::range、preview、dynamics。由数字串验证语法、精度和范围。剪段至少 50 毫秒，回听时长大于零且不超过 180 秒，转录筛选按纳秒比较半开区间。实际文本输出和 FFmpeg 读入另验 |
+| U55 精确秒数 | parse_ns、cut、interval、listen、meter | plan::range、preview、dynamics。由数字串验证语法、精度和范围。剪段至少 50 毫秒，原生预览按有效轨道校验起止，转录筛选按纳秒比较半开区间。旧 listen 的时长约束不参与原生预览。实际文本输出和 FFmpeg 读入另验 |
 | U56 换片回执链 | edit_response、journal::tip、edit_path、journal::ready、journal::unchanged | replacement::latest、preview、replace。提议顺序与逆序索引须互逆，每条记录恰好使用一次。正 CID 相邻衔接且无环，疑似受理只允许在核查模式的链尾。上传后须重查相同摘要及核验状态。原始文件枚举、拒绝响应过滤和候选排序另验 |
 | U57 转录分段 | pcm::decode、energy、segment、consumption、speech_cut、pcm_advance | 从单声道 s16le 原始字节算 151 个等长窗口的精确整数平方和。取首次最小值，短尾段全保留，拒绝奇数字节，推进不丢样本。浮点舍入曾造成的近似同分可能改变切点。实际解码、缓冲搬移、识别及断点文件另验 |
 | U58 语音字符对齐 | score_row、scores、measured、align、source、matrix_limit | progression::Line::new 调用[对齐函数](../scripts/domain/alignment.rs)。验证后缀最长公共子序列递推、ASCII 大小写、同分先跳过字幕字、相同时间不重复设点。字符数乘积大于 65536 或任一序列为空时只保留端点。重音必须在输入词表中有相同字符和时间。识别、筛选语音窗口和分词另验 |
@@ -142,7 +184,7 @@ cargo +1.100.1 clippy --offline --locked --manifest-path scripts/uploader/Cargo.
 | U109 原版重试 | [delivery](../scripts/domain/delivery.rs) 的 inspection、command、next、prior_owner、retryable、reissue、renewed、handoff、resumable | 分开只读检查、普通投稿和同版重试。旧尝试、阶段和许可使用情况必须匹配。已存回执、未知阶段或旧许可未终结均不得重签。核对当前账号、成员、场次、封存、直发范围与全新尝试的写入计数和回读结果 |
 | U110 审核与构建 | [delivery](../scripts/domain/delivery.rs) 的 renderer、scope_renderer、witness、unchanged | 新审核不采用运行程序的构建标识，本地缓存保留构建标识。旧格式要求重算签名、制作凭据与原审核签名相等。已封存的格式不可被后续直发覆盖。完整快照的值判等和非空编码逐字节相同须同时成立 |
 | U111 观看边界 | [viewing](../scripts/domain/viewing.rs) 的 original、window、smaller、track、measured、project、advances、frontier | [切分](../templates/project/live/src/watchmedia.rs)使用原片相对纳秒、实际字节与片长。正上限下窗口越过缺口起点，失败时细分上限严格下降或停止。对任意连续推进序列归纳证明前缀覆盖，不能从命令参数推出真实解码时间 |
-| U112 逐页证据 | 同模块的 page、close、projection、sampled、gaps、covered、reusable、invalidate | [观看](../templates/project/live/src/watch.rs)对每一页重建预期参数，校验引用、游标和范围。末页须满足画面采样要求，音频和实际审阅分别覆盖窗口。已排序区间的补集逐点等价于未覆盖部分。未完成或有阻塞不能建库。来源变化禁止旧引用，局部观察复用另需时轴相同和前后文摘要匹配 |
+| U112 逐页证据 | 同模块的 page、close、projection、sampled、gaps、covered、reusable、invalidate、short_audio_end、close_short_audio | [观看](../templates/project/live/src/watch.rs)逐页校验引用、参数、游标和范围。混合概览只计画面，候选精看、旧联合窗和电台依原声覆盖检查。仅视频可按探测到的短音轨终点核实音频，尾差同时受绝对和相对上限约束。只将无音轨尾部计入画面，严禁越过终点申报原声。已排序区间的补集逐点等价于未覆盖部分。标准对应的覆盖未完成或有阻塞不能建库。来源变化禁止旧引用。轨道探测、实际传输、解码与观察属于外部条件 |
 | U113 候选与恢复 | 同模块的 catalog、independence、merge、estimate、selected、stable、advance、checkpoint、persisted、retry_once | 对同一来源、时长和有序判断，两个任意发布环境产生逐项相等的编号、内容、顺序及预计时长。允许空库。候选的分段只在同一判断内合并。制作比对来源、证据、版本、事件和区间。断点核对 SQL 形状和代次，重复上一次输入不再推进 |
 | U114 标题 | [headline](../scripts/domain/headline.rs) 的 prefix、plain、compose、published、different_copy、metadata、argument、claim、request、format_allowed | 完整标题含合法日期、空格、成员名、全角冒号及仅去 LF 的正文。同一前缀下正文不同不能得出相同标题。核对 [封存](../templates/project/live/src/posting.rs)、[许可](../scripts/uploader/upload.rs) 和[网页请求](../scripts/uploader/biliup/uploader/bilibili.rs) 所用值。请求只允许一条分 P，稿件与分 P 的标题字节均须匹配 |
 | U115 未来入集 | [season](../scripts/domain/season.rs) 的 default_route、deadline、schedule、timed、current、wake_allowed、permit、ready、timer_safety、waiver_atomic | [回查](../templates/project/live/src/audit.rs)用原回执时刻加 600 秒，检查待办、原绑定、标题与目标。定时分支须已公开、无放弃或换稿、无未决添加。写意图事务内再次核对新观测。对任意放弃序列检查每步写入数与回读条件 |

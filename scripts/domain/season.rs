@@ -10,6 +10,15 @@ use super::{
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+// A search hint only. Never a binding or a fallback section ID.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r@==name@+"直播切片"@))]
+pub fn suggested_title(name: &str) -> String {
+    let mut title = String::new();
+    title.push_str(name);
+    title.push_str("直播切片");
+    title
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
     pub open spec fn zero(a:Atom)->bool {

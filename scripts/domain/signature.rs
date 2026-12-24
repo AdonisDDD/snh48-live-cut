@@ -178,6 +178,17 @@ verus! {
         }
     }
 
+    fn edited_storyboard<T>(old:&[Field<T>],new:&[Field<T>],board:&T)
+        requires present(old@,"storyboard"@,board), !present(new@,"storyboard"@,board)
+    {
+        let a=fields(old);
+        let b=fields(new);
+        proof {
+            reveal_strlit("storyboard");reveal_strlit("clip_id");
+            assert(present(a@,"storyboard"@,board) && !present(b@,"storyboard"@,board));
+            assert(a@!=b@);
+        }
+    }
     pub open spec fn drawing(v:super::tree::Node,i:int)->super::tree::Node{
         super::tree::field(super::tree::at(super::tree::field(v,"chapters"),i),"svg")
     }

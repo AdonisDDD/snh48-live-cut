@@ -26,7 +26,7 @@ pub fn statement(text: &str) -> Option<i32> {
     }
 }
 pub(crate) fn config(root: &Path) -> Result<Value> {
-    let cfg: Value = serde_json::from_slice(
+    let mut cfg: Value = serde_json::from_slice(
         &fs::read(safe(root, "biliup.json")?).context("请核对 biliup.json")?,
     )?;
     public(&cfg)?;
@@ -44,8 +44,22 @@ pub(crate) fn config(root: &Path) -> Result<Value> {
                 | "close_reply"
                 | "close_danmu"
         ))),
-        "投稿配置含未支持字段，请按示例核对"
+        "投稿配置含未支持字段，请核对本机设置"
     );
+    // Missing keys are normal for new installations. Null, non-integers and
+    // conflicting legacy values must never be silently replaced.
+    let legacy = |key: &str| {
+        cfg.get(key)
+            .map(|v| v.as_i64().context("旧版投稿分区格式异常，保留原设置"))
+            .transpose()
+    };
+    let (zone, human) = domain::submission_zone(legacy("tid")?, legacy("human_type2")?)
+        .context("旧版投稿分区与程序不符，保留原设置")?;
+    cfg["tid"] = json!(zone);
+    cfg["human_type2"] = json!(human);
+    if let Some(choice) = cfg["copyright"].as_str() {
+        cfg["copyright"] = json!(domain::copyright_choice(choice).context("版权请选择自制或转载")?);
+    }
     Ok(cfg)
 }
 fn visible(cfg: &Value) -> bool {
@@ -62,17 +76,15 @@ fn options(cfg: &Value, args: &mut Vec<String>) -> Result<Vec<&'static str>> {
     public(cfg)?;
     let mut issues = vec![];
     let code = statement(cfg["statement"].as_str().unwrap_or_default());
-    if cfg["tid"] != 137 {
-        issues.push("需要 tid=137")
-    } else {
-        args.push("--tid=137".into())
-    }
-    if cfg["human_type2"] != 1002 {
-        issues.push("需要 human_type2=1002")
-    }
+    let (zone, human) = domain::submission_zone(
+        Some(cfg["tid"].as_i64().context("缺少投稿分区")?),
+        Some(cfg["human_type2"].as_i64().context("缺少投稿类别")?),
+    )
+    .context("投稿分区与程序不符")?;
+    args.push(format!("--tid={zone}"));
     if let Some(code) = code {
         args.push(format!(
-            r#"--extra-fields={{"human_type2": 1002, "creation_statement": {{"id": {code}}}}}"#
+            r#"--extra-fields={{"human_type2": {human}, "creation_statement": {{"id": {code}}}}}"#
         ));
     } else {
         issues.push("创作声明待确认或暂不支持")
@@ -96,7 +108,7 @@ fn options(cfg: &Value, args: &mut Vec<String>) -> Result<Vec<&'static str>> {
                 issues.push("转载需要填写 source")
             }
         }
-        _ => issues.push("copyright 需要选择 1 自制或 2 转载"),
+        _ => issues.push("copyright 需要选择自制或转载"),
     }
     let no = cfg["no_reprint"]
         .as_bool()
@@ -110,12 +122,7 @@ fn options(cfg: &Value, args: &mut Vec<String>) -> Result<Vec<&'static str>> {
     }
     if issues.is_empty() {
         ensure!(
-            domain::settings(
-                visible(cfg),
-                cfg["tid"].as_i64().unwrap_or_default(),
-                cfg["human_type2"].as_i64().unwrap_or_default(),
-                code.unwrap_or_default()
-            ),
+            domain::settings(visible(cfg), zone, human, code.unwrap_or_default()),
             "投稿设置不符"
         )
     }
@@ -456,6 +463,7 @@ impl Review<'_> {
         notify: bool,
         phase: &str,
         run: Option<&DirectRun>,
+        creative: Option<&Value>,
     ) -> Result<Value> {
         let row = self.row(phase)?;
         let owner = account::binding(self.db, self.member)?;
@@ -498,6 +506,11 @@ impl Review<'_> {
             .optional()?;
         let seal: Option<Value> = prior.as_deref().map(serde_json::from_str).transpose()?;
         let selected = clip.get("watch").is_some();
+        let legacy = creative.is_none()
+            && clip.get("storyboard").is_none()
+            && seal.as_ref().is_some_and(|s| {
+                s.get("creative_review").is_none() && s.get("watch") == clip.get("watch")
+            });
         let marker = seal.as_ref().and_then(|v| v.get("title_format"));
         ensure!(
             domain::headline::format_allowed(
@@ -518,6 +531,7 @@ impl Review<'_> {
                 &clip,
                 row["clip_id"].as_str().context("缺少候选身份")?,
                 seal.is_some(),
+                legacy,
             )?;
         } else {
             ensure!(
@@ -587,6 +601,18 @@ impl Review<'_> {
             clip["title"] == topic && data["title"] == pipeline::title(&visual, &clip)?,
         )?;
         data["cast_digest"] = json!(stamp);
+        if !legacy {
+            let notes = creative
+                .or_else(|| seal.as_ref()?.get("creative_review"))
+                .context("尚未完成当前版本的创作复审")?;
+            preview::accept_review(
+                row["folder"].as_str().context("缺少目录")?,
+                &clip,
+                &data["files"],
+                notes,
+            )?;
+            data["creative_review"] = notes.clone();
+        }
         if let Some(stamp) = scan.snapshot(&clip, direct, notify)? {
             data["keyword_review"] = json!(stamp);
         }
@@ -723,14 +749,19 @@ impl Review<'_> {
     }
 }
 pub fn seal(
-    db: &Connection,
-    root: &Path,
-    member: i64,
-    live: &str,
+    job: ledger::Job,
     version: &str,
     target: &str,
     run: Option<&DirectRun>,
+    path: &str,
 ) -> Result<()> {
+    let ledger::Job {
+        db,
+        root,
+        member,
+        live,
+    } = job;
+    let notes = preview::read_review(root, path)?;
     let direct = run.is_some();
     if !matches!(target, "standalone" | "awaiting-season") {
         audit::target(target)?;
@@ -743,7 +774,7 @@ pub fn seal(
         live,
         version,
     };
-    let mut data = review.snapshot(target, direct, true, "review", run)?;
+    let mut data = review.snapshot(target, direct, true, "review", run, Some(&notes))?;
     if exists(&tx, "SELECT 1 FROM review_seals WHERE version=?", [version])? {
         ensure!(
             review.sealed()? == data,
@@ -881,7 +912,7 @@ pub(super) fn validate_retry(
         "原直发模式已变化"
     );
     reply::put(json!({"next":"check_review_inputs"}));
-    let current = r.snapshot(target, direct, false, "submitting", None)?;
+    let current = r.snapshot(target, direct, false, "submitting", None, None)?;
     if !unchanged(&saved, &current)? {
         reply::put(json!({"error":"review_changed"}));
         bail!("已审核内容、参数或绑定变化，请核对原始依据")
@@ -932,7 +963,7 @@ pub fn publish(
     );
     public(&saved["config"])?;
     let target = saved["target"].as_str().context("缺少去向")?;
-    let current = r.snapshot(target, direct, true, phase, None)?;
+    let current = r.snapshot(target, direct, true, phase, None, None)?;
     if current["keyword_review"] != saved["keyword_review"] {
         reply::put(json!({"error":"keyword_review_changed","next":"revise_and_review"}));
         bail!("关键词或核查依据变化，请重新制作并复核");
@@ -1013,7 +1044,7 @@ pub fn publish(
         requested: version.as_bytes(),
         snapshot: unchanged(
             &saved,
-            &locked.snapshot(target, direct, false, phase, None)?,
+            &locked.snapshot(target, direct, false, phase, None, None)?,
         )?,
         account: account.as_bytes(),
         sealed: unchanged(&saved, &locked.sealed()?)?,
@@ -1353,6 +1384,7 @@ fn finish_attempt(r: &Review, attempt: &str, saved: &Value, decision: Option<&st
             direct,
             false,
             "review",
+            None,
             None,
         )
         .and_then(|v| unchanged(saved, &v))

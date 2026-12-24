@@ -11,7 +11,7 @@ pub fn available_font(root: &std::path::Path) -> bool {
 use anyhow::{Context, Result, ensure};
 pub use chapters::validate as validate_chapters;
 #[allow(unused_imports)]
-pub use chapters::{chapter, reaction, story};
+pub use chapters::{chapter, reactions, story};
 pub(crate) use marks::revise_marks;
 pub use scene::portrait_signature;
 #[allow(unused_imports)]
@@ -37,6 +37,57 @@ fn layout(probe: &Value, radio: bool, rect: &Value) -> Result<Layout> {
         .map_err(anyhow::Error::msg)
 }
 
+pub(crate) fn features<'a>(
+    data: &Value,
+    meta: &'a Value,
+    clip: &'a Value,
+) -> Result<(scene::Features<'a>, Rate)> {
+    let radio = meta["radio"].as_bool().context("缺少节目类型")?;
+    let layout = layout(data, radio, &clip["art"]["video_rect"])?;
+    Ok((
+        scene::features(meta, clip, radio, layout.wide)?,
+        layout.rate,
+    ))
+}
+
+// Use the same independently rounded parts and frame centres as the painter.
+pub(crate) fn shot_frames(clip: &Value, rate: Rate) -> Result<Vec<Vec<usize>>> {
+    let cuts = dynamics::parts(clip)?;
+    let board = &clip["storyboard"];
+    let doc = crate::plan::project(board, |s| s);
+    match crate::domain::director::check(&doc, &cuts, &crate::domain::tree::Node::Absent, false) {
+        Some(0) => {
+            anyhow::bail!("请填写 storyboard.intent 和与每个剪段对应的 storyboard.parts 分镜组")
+        }
+        Some(i) => anyhow::bail!(
+            "第 {i} 段分镜须从剪段起点开始，at 在段内严格递增，逐镜填写 source、purpose、treatment"
+        ),
+        None => (),
+    }
+    let mut base = 0;
+    let mut result = Vec::new();
+    for (i, (a, b)) in cuts.into_iter().enumerate() {
+        let p = clock::part(a, b, i64::MAX, rate).context("分镜剪段时钟无效")?;
+        let shots = board["parts"][i].as_array().context("缺少分镜组")?;
+        let mut starts = Vec::new();
+        for (j, shot) in shots.iter().enumerate() {
+            let t = crate::plan::nanos(&shot["at"])?;
+            let end = shots
+                .get(j + 1)
+                .map(|x| crate::plan::nanos(&x["at"]))
+                .transpose()?
+                .unwrap_or(b);
+            let f = clock::first_visible(&p, rate, t, end)
+                .flatten()
+                .with_context(|| format!("第 {} 段第 {} 镜没有可显示帧", i + 1, j + 1))?;
+            starts.push(crate::domain::frame(base, p.frames, f).context("分镜帧位置溢出")?);
+        }
+        result.push(starts);
+        base = crate::domain::extend(base, p.frames).context("分镜总帧数溢出")?;
+    }
+    Ok(result)
+}
+
 fn parts_for(clip: &Value, duration: i64, rate: Rate) -> Result<Vec<Part>> {
     let mut parts = vec![];
     for pair in clip["parts"].as_array().context("缺少剪点")? {
@@ -60,16 +111,19 @@ impl Part {
         clock::time(self, rate, local).context("帧位置无效")
     }
 }
-fn duration_ns(data: &Value) -> Result<i64> {
+fn duration_ns(data: &Value, radio: bool) -> Result<i64> {
+    if radio {
+        return Ok(crate::watch_media::radio_span(data)?.1);
+    }
     crate::plan::nanos(&serde_json::from_str(
         data["format"]["duration"]
             .as_str()
             .context("缺少原片时长")?,
     )?)
 }
-pub fn preflight(path: &Path, radio: bool, clips: &[Value]) -> Result<()> {
+pub fn preflight(path: &Path, radio: bool, clips: &[Value]) -> Result<Value> {
     let data = probe(path)?;
-    let duration = duration_ns(&data)?;
+    let duration = duration_ns(&data, radio)?;
     ensure!(
         data["streams"]
             .as_array()
@@ -79,11 +133,20 @@ pub fn preflight(path: &Path, radio: bool, clips: &[Value]) -> Result<()> {
     for clip in clips {
         let layout = layout(&data, radio, &clip["art"]["video_rect"])?;
         parts_for(clip, duration, layout.rate)?;
-        cover_at(clip, radio, duration)?;
+        cover_at(
+            clip,
+            crate::domain::art::format(radio, layout.wide),
+            duration,
+        )?;
     }
-    Ok(())
+    Ok(data)
 }
-fn cover_at(clip: &Value, radio: bool, duration: i64) -> Result<f64> {
+fn cover_at(clip: &Value, format: crate::domain::art::Format, duration: i64) -> Result<f64> {
+    let radio = format == crate::domain::art::Format::Radio;
+    ensure!(
+        crate::domain::art::video_fields(format, &crate::plan::project(clip, |s| s)),
+        "电台省略 cover_at 和 art.video_rect。直播请核对两个字段的位置"
+    );
     let at = if radio {
         None
     } else {
@@ -97,10 +160,14 @@ fn cover_at(clip: &Value, radio: bool, duration: i64) -> Result<f64> {
 }
 pub fn scene_check(root: &Path, probe: &Value, meta: &Value, clip: &Value) -> Result<()> {
     let layout = layout(probe, meta["radio"] == true, &clip["art"]["video_rect"])?;
-    let total = parts_for(clip, duration_ns(probe)?, layout.rate)?
-        .iter()
-        .try_fold(0, |base, p| crate::domain::extend(base, p.frames))
-        .context("总帧数超出范围")?;
+    let total = parts_for(
+        clip,
+        duration_ns(probe, meta["radio"] == true)?,
+        layout.rate,
+    )?
+    .iter()
+    .try_fold(0, |base, p| crate::domain::extend(base, p.frames))
+    .context("总帧数超出范围")?;
     for cover in [true, false] {
         let c = Canvas {
             meta,
@@ -368,7 +435,8 @@ pub fn sample(root: &Path, meta: &Value, path: &Path, ns: i64, out: &Path) -> Re
     };
     crate::plan::check_titles(&clip)?;
     let parts = if supplied {
-        parts_for(&clip, duration_ns(&data)?, layout.rate)?
+        scene::features(meta, &clip, radio, layout.wide)?.check(&clip, layout.rate)?;
+        parts_for(&clip, duration_ns(&data, radio)?, layout.rate)?
     } else {
         vec![]
     };
@@ -511,8 +579,9 @@ fn render_to(
         });
         fs::create_dir(&folder)?;
         let layout = layout(&data, radio, &clip["art"]["video_rect"])?;
+        scene::features(meta, clip, radio, layout.wide)?.check(clip, layout.rate)?;
         let fps = layout.rate.fps();
-        let parts = parts_for(clip, duration_ns(&data)?, layout.rate)?;
+        let parts = parts_for(clip, duration_ns(&data, radio)?, layout.rate)?;
         let total = parts
             .iter()
             .try_fold(0, |base, p| crate::domain::extend(base, p.frames))
@@ -534,7 +603,11 @@ fn render_to(
             total,
             fps,
         };
-        let instant = cover_at(clip, radio, duration_ns(&data)?)?;
+        let instant = cover_at(
+            clip,
+            crate::domain::art::format(radio, layout.wide),
+            duration_ns(&data, radio)?,
+        )?;
         pinned = scene::verify_portrait(&ctx, &fonts)?;
         let poster = scene::paint(&ctx, &fonts, title)?;
         cover(

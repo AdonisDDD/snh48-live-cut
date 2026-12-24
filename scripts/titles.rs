@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 pub const MESSAGE: &str = "标题禁止出现 K-pop 人名，请改用内容或情境描述";
 // Bind a replaceable preview to the checked renderer generation and alias data.
 pub const PREVIEW_RULES: &str = concat!(
-    "bound-candidate-cover-title-v3\n",
+    "bound-candidate-three-formats-layered-reactions-slow-release\n",
     include_str!("../references/kpop.csv")
 );
 

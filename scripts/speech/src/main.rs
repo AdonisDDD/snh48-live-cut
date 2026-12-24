@@ -1,3 +1,4 @@
+mod acoustic;
 #[path = "../../domain/mod.rs"]
 mod domain;
 #[path = "../../integrity.rs"]
@@ -20,6 +21,7 @@ fn transcribe(
     mut output: impl Write,
     recognizer: &OfflineRecognizer,
     checkpoint: Option<&Path>,
+    meter: &mut acoustic::Meter,
 ) -> Result<(u64, Vec<String>)> {
     use std::collections::HashMap;
     let mut saved = HashMap::new();
@@ -61,25 +63,29 @@ fn transcribe(
             break;
         }
         let end = domain::pcm::segment(&bytes[..used]).context("音频样本截断或切分窗口异常")?;
-        samples.clear();
-        samples.extend(
-            bytes[..end * 2]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|x| domain::pcm::decode(x[0], x[1]) as f32 / 32768.),
-        );
         let (next, remaining) =
             domain::pcm_advance(start, end, used).context("音频时间或缓冲区异常")?;
         let pcm = integrity::hash(&bytes[..end * 2]);
-        let prior = saved
-            .remove(&start)
-            .filter(|(_, v)| v["pcm"] == pcm && v["end"] == next);
+        let prior = saved.remove(&start).filter(|(_, v)| {
+            v["pcm"] == pcm && v["end"] == next && v["format"] == acoustic::FORMAT
+        });
+        let cached: Option<Vec<acoustic::Bin>> = prior
+            .as_ref()
+            .and_then(|(_, v)| serde_json::from_value(v["bins"].clone()).ok());
+        let bins = meter.feed(&bytes[..end * 2], cached.as_deref());
         let mut block = Vec::new();
         if let Some((name, record)) = prior {
             used_parts.push(name);
             block.extend_from_slice(record["line"].as_str().context("断点异常")?.as_bytes());
         } else {
+            samples.clear();
+            samples.extend(
+                bytes[..end * 2]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|x| domain::pcm::decode(x[0], x[1]) as f32 / 32768.),
+            );
             if samples[..end].iter().any(|s| s.abs() > 0.003) {
                 let stream = recognizer.create_stream();
                 stream.accept_waveform(16000, &samples[..end]);
@@ -100,7 +106,7 @@ fn transcribe(
             }
             if let Some(dir) = checkpoint {
                 let data = serde_json::to_vec(
-                    &json!({"start":start,"end":next,"pcm":pcm,"line":std::str::from_utf8(&block)?}),
+                    &json!({"start":start,"end":next,"pcm":pcm,"line":std::str::from_utf8(&block)?,"format":acoustic::FORMAT,"bins":bins}),
                 )?;
                 let name = format!("{}.part", integrity::hash(&data));
                 let path = dir.join(&name);
@@ -163,6 +169,9 @@ fn main() -> Result<()> {
             "file",
             "-i",
             &source,
+            "-map",
+            "0:a:0",
+            "-xerror",
             "-vn",
             "-af",
             "aresample=16000:async=1000:first_pts=0",
@@ -174,18 +183,25 @@ fn main() -> Result<()> {
         ])
         .stdout(Stdio::piped())
         .spawn()?;
+    let mut meter = acoustic::Meter::default();
     let result = transcribe(
         decoder.stdout.take().unwrap(),
         out,
         &recognizer,
         checkpoint.as_deref().map(Path::new),
+        &mut meter,
     );
     let status = decoder.wait()?;
     let (samples, parts) = result?;
     ensure!(status.success() && samples > 0, "解码失败，转录不完整");
     if checkpoint.is_some() {
         let mut receipt = fs::File::create_new(Path::new(&file).with_extension("complete"))?;
-        serde_json::to_writer(&mut receipt, &json!({"samples":samples,"parts":parts}))?;
+        let (count, bins) = meter.finish();
+        ensure!(count == samples, "声音特征与转录时轴不符");
+        serde_json::to_writer(
+            &mut receipt,
+            &json!({"samples":samples,"parts":parts,"acoustic":[acoustic::FORMAT,count,bins]}),
+        )?;
         receipt.sync_all()?;
     }
     Ok(())

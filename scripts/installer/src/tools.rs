@@ -60,6 +60,44 @@ fn install(dir: &Path, name: &str, online: bool, dst: &str) -> Result<()> {
     let bin = compile(dir, name, online, None)?;
     write(dst, &fs::read(bin)?, 0o755)
 }
+
+// Independent roster setup must not unpack a project, replace its link or
+// overwrite an existing program. The caller holds the project install lock.
+pub fn roster_only(skill: &Path, online: bool) -> Result<()> {
+    let dir = safe(".tools/bin")?;
+    let dst = safe(".tools/bin/roster")?;
+    let link = Path::new(LINK);
+    let linked = link.is_symlink() || link.try_exists()?;
+    if linked {
+        ensure!(link.canonicalize()? == skill, "请核对现有技能链接");
+    }
+    let bin = compile(&skill.join("templates/roster"), "roster", online, None)?;
+    let built = fs::read(bin)?;
+    if dst.try_exists()? {
+        let meta = dst.symlink_metadata()?;
+        ensure!(
+            meta.is_file()
+                && meta.nlink() == 1
+                && meta.permissions().mode() & 0o111 != 0
+                && domain::editing::same_bytes(&built, &fs::read(&dst)?),
+            "已有名册工具与本次构建不一致，保留原文件"
+        );
+    } else {
+        fs::create_dir_all(&dir)?;
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        temp.write_all(&built)?;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o755))?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(dst)?;
+    }
+    if !linked {
+        symlink(skill, link)?;
+    }
+    report(json!({"roster":".tools/bin/roster"}));
+    Ok(())
+}
+
 pub fn build(skill: &Path, online: bool, uploader: bool, dev: bool) -> Result<()> {
     if !dev {
         install(

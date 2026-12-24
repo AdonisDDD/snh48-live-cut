@@ -5,10 +5,39 @@ use domain::listing;
 #[path = "../../../../scripts/domain/availability.rs"]
 mod availability;
 
-pub type Lookup = fn(&Path, NaiveDate, &profile::Member, &mut &'static str) -> Result<Vec<Live>>;
+pub type Lookup =
+    fn(&Path, NaiveDate, NaiveDate, &profile::Member, &mut &'static str) -> Result<Vec<Live>>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Recent {
+    pub start: DateTime<FixedOffset>,
+    pub end: DateTime<FixedOffset>,
+    pub preceding: usize,
+}
+impl Recent {
+    pub fn ending_at(time: std::time::SystemTime) -> Result<Self> {
+        let end = DateTime::<chrono::Utc>::from(time)
+            .with_timezone(&FixedOffset::east_opt(28800).unwrap());
+        let start = end
+            .checked_sub_signed(chrono::TimeDelta::days(1))
+            .context("查询时间越界")?;
+        Ok(Self {
+            start,
+            end,
+            preceding: 0,
+        })
+    }
+    pub fn includes(self, t: DateTime<FixedOffset>) -> bool {
+        self.start <= t && t <= self.end
+    }
+    pub fn describe(self) -> Value {
+        json!({"start":self.start.to_rfc3339(),"end":self.end.to_rfc3339(),"preceding":self.preceding})
+    }
+}
 
 #[allow(dead_code)] // Filled only by an installed replay adapter.
 pub struct Query {
+    pub(crate) recent: Option<Recent>,
     pub first: NaiveDate,
     pub last: NaiveDate,
     pub only: Option<i64>,
@@ -66,12 +95,22 @@ pub(crate) fn presence(out: &mut Value, rows: Option<&[Live]>) {
         }
     }
 }
+// Detect accidental changes to the window, ordinal offset or items during reuse.
+pub(crate) fn range_digest(v: &Value) -> Result<String> {
+    Ok(integrity::hash(&serde_json::to_vec(&(
+        &v["member_id"],
+        &v["range"],
+        &v["counts"],
+        &v["items"],
+    ))?))
+}
 pub fn check_live(args: &[String], lookup: Option<Lookup>) -> (Value, i32) {
+    let issued = std::time::SystemTime::now();
     let mut out = json!({"schema":1,"intent":"check-live","timezone":"Asia/Shanghai","status":"unknown","member_id":null,"date":null,"counts":null,"items":null});
     presence(&mut out, None);
     if args == ["--help"] || args == ["-h"] {
         out["usage"] = json!("check-live [MEMBER] [--date YYYY-MM-DD|today|yesterday] [--json]");
-        out["default"] = json!({"date":"yesterday","member":"current"});
+        out["default"] = json!({"scope":"last_24h","member":"current","online":true});
         out["status"] = json!("help");
         return (out, 0);
     }
@@ -96,9 +135,23 @@ pub fn check_live(args: &[String], lookup: Option<Lookup>) -> (Value, i32) {
         Err(error) => return reject(out, error),
     };
     let mut code = "invalid_arguments";
-    let answer = (|| -> Result<Vec<Live>> {
-        let date = resolve_day(parsed.day, beijing_today(std::time::SystemTime::now())?)?;
-        out["date"] = json!(date_text(date));
+    let answer = (|| -> Result<Value> {
+        let (first, last, period) = if let Some(day) = parsed.day {
+            let day = resolve_day(day, beijing_today(issued)?)?;
+            out["date"] = json!(date_text(day));
+            out["scope"] = json!("day");
+            (day, day, None)
+        } else {
+            let range = Recent::ending_at(issued)?;
+            out["scope"] = json!("last_24h");
+            out["range"] = range.describe();
+            out["range"]["preceding"] = Value::Null;
+            (
+                range.start.date_naive(),
+                range.end.date_naive(),
+                Some(range),
+            )
+        };
         let root = env::current_dir()?.canonicalize()?;
         ensure!(Path::new(ROOT).canonicalize()? == root, "运行目录异常");
         code = "member_unresolved";
@@ -111,11 +164,42 @@ pub fn check_live(args: &[String], lookup: Option<Lookup>) -> (Value, i32) {
         let bytes = domain::codec::encode_id(m.id).context("无效成员 ID")?;
         out["member_id"] = json!(String::from_utf8(bytes)?);
         out["member"] = json!(m.name);
-        lookup(&root, date, &m, &mut code)
+        let mut rows = lookup(&root, first, last, &m, &mut code)?;
+        code = "incomplete_response";
+        if let Some(mut range) = period {
+            let mut ids = HashSet::new();
+            ensure!(
+                rows.iter().all(|r| r.uid == Some(m.id)
+                    && ids.insert(r.id)
+                    && (first..=last).contains(&r.start.date_naive())),
+                "清单范围或身份冲突"
+            );
+            numbered(&rows, None, None)?;
+            range.preceding = rows.iter().take_while(|r| r.start < range.start).count();
+            rows.retain(|r| range.includes(r.start));
+            out["range"] = range.describe();
+        }
+        let mut complete = out.clone();
+        presence(&mut complete, Some(&rows));
+        let items = complete["items"].as_array_mut().context("清单条目缺失")?;
+        ensure!(items.len() == rows.len(), "清单条目数量不符");
+        for (item, row) in items.iter_mut().zip(&rows) {
+            ensure!(
+                item["live_id"]
+                    .as_str()
+                    .and_then(|id| id.parse::<i64>().ok())
+                    == Some(row.id),
+                "清单顺序不符"
+            );
+            item["team"] = json!(component(&row.team)?);
+        }
+        if period.is_some() {
+            complete["range_digest"] = json!(range_digest(&complete)?);
+        }
+        Ok(complete)
     })();
     match answer {
-        Ok(rows) => {
-            presence(&mut out, Some(&rows));
+        Ok(mut out) => {
             out["status"] = json!("ok");
             out["next"] = json!("none");
             (out, domain::boundary::query_exit(true, false, false))
@@ -138,7 +222,9 @@ pub(crate) fn run_with_resume(
     resume: impl FnOnce(&rusqlite::Connection, i64, i64) -> Result<()>,
     execute: impl FnOnce(&profile::Member, Query) -> Result<()>,
 ) -> Result<()> {
+    let issued = std::time::SystemTime::now();
     let derived;
+    let mut recent = None;
     let args = if let [action, name, flag, id] = args
         && action == "download"
         && flag == "--live-id"
@@ -173,13 +259,42 @@ pub(crate) fn run_with_resume(
             id.clone(),
         ];
         derived.as_slice()
+    } else if let [action, rest @ ..] = args
+        && action == "list"
+        && (rest.is_empty()
+            || rest[0].starts_with("--")
+            || rest.get(1).is_none_or(|s| s.starts_with("--")))
+    {
+        let range = Recent::ending_at(issued)?;
+        let (name, opts) = match rest {
+            [name, opts @ ..] if !name.starts_with("--") => {
+                ensure!(
+                    day_at(name, range.end.date_naive()).is_err(),
+                    "指定开播日时须提供成员"
+                );
+                (name.clone(), opts)
+            }
+            _ => (profile::current_id(root)?, rest),
+        };
+        recent = Some(range);
+        derived = vec![
+            action.clone(),
+            range.start.date_naive().to_string(),
+            name,
+            "--to".into(),
+            range.end.date_naive().to_string(),
+        ]
+        .into_iter()
+        .chain(opts.iter().cloned())
+        .collect();
+        derived.as_slice()
     } else {
         args
     };
     let [action, day, name, options @ ..] = args else {
         bail!("用法：list|download YYYY-MM-DD 成员 [--to 结束日期] [--live-id 直播ID]")
     };
-    let today = beijing_today(std::time::SystemTime::now())?;
+    let today = beijing_today(issued)?;
     let first = day_at(day, today)?;
     let mut kind = None;
     let mut end = None;
@@ -208,6 +323,7 @@ pub(crate) fn run_with_resume(
     execute(
         &member,
         Query {
+            recent,
             first,
             last,
             only,
@@ -299,19 +415,48 @@ pub(crate) fn record_prepared(
 ) -> Result<()> {
     let name = component(&member.name)?;
     let Query {
+        recent,
         first,
         last,
         only,
         kind,
         download,
     } = q;
-    let chosen = numbered(rows, only, kind)?;
+    let mut chosen = numbered(rows, only, kind)?;
+    let label = if let Some(mut range) = recent {
+        if download {
+            ensure!(
+                first == last
+                    && only.is_some()
+                    && rows
+                        .iter()
+                        .all(|r| range.includes(r.start) && r.start.date_naive() == first),
+                "滚动清单超出授权开播日或时间"
+            );
+            if first == range.start.date_naive() {
+                for (_, index) in &mut chosen {
+                    *index = index.checked_add(range.preceding).context("日内序号越界")?;
+                }
+            }
+        } else {
+            range.preceding = rows.iter().take_while(|r| r.start < range.start).count();
+            chosen.retain(|(row, _)| range.includes(row.start));
+            ensure!(
+                only.is_none() || !chosen.is_empty(),
+                "指定直播 ID 不在本次查询范围"
+            );
+        }
+        reply::put(json!({"scope":"last_24h","range":range.describe()}));
+        format!("{} 至 {}", range.start.to_rfc3339(), range.end.to_rfc3339())
+    } else {
+        format!("{first} 至 {last}")
+    };
     reply::put(
         json!({"member_id":member.id.to_string(),"first":first.to_string(),"last":last.to_string(),"count":chosen.len(),"items":[],"next":if chosen.is_empty(){"none"}else{"inspect_items"}}),
     );
     let radios = chosen.iter().filter(|(row, _)| row.radio).count();
     println!(
-        "{first} 至 {last} {name}（{}）共 {} 场回放，直播 {} 场，电台 {radios} 场",
+        "{label} {name}（{}）共 {} 场回放，直播 {} 场，电台 {radios} 场",
         member.id,
         chosen.len(),
         chosen.len() - radios
@@ -322,8 +467,7 @@ pub(crate) fn record_prepared(
     }
     let db = recordings::open(root)?;
     for (row, index) in chosen {
-        let file = row.filename(name, index);
-        recordings::remember(&db, row, name, &file)?;
+        let file = recordings::remember(&db, row, name, &row.filename(name, index))?;
         let state = recordings::refresh(&db, root, member.id, row.id)?;
         let edit: String = db.query_row(
             "SELECT edit_status FROM recordings WHERE member_id=? AND live_id=?",

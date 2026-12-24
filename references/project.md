@@ -24,7 +24,7 @@ sh "$SKILL_DIR/scripts/install" --onboard
 
 > 请在本机打开工作目录里的「Setup.command」，隐藏输入自己的直播 Token，再按提示扫码登录 B 站（`y` 单个，`m` 多个）。已有非空凭据会跳过，暂不配置可回车。请勿发送 Token、Cookie 或二维码。
 >
-> 请一次说明成员姓名，可多位。新成员默认逐条复核，想整场直发可指明成员。指定每位成员使用哪个 B 站账号，确认版权（自制或转载）、实际转载来源和创作声明（含 AI 生成内容或无需标注）。在本机弹出的 24 色色卡里点选应援色。暂不确定的项目可以稍后补。固定投娱乐区，按“成员姓名直播切片”查找合集。
+> 请一次说明成员姓名，可多位。想整场直发可指明成员。指定每位成员使用哪个 B 站账号，确认版权（自制或转载）、实际转载来源和创作声明（含 AI 生成内容或无需标注）。在本机色卡里点选应援色。暂不确定的项目可以稍后补。投稿前会核对分区和合集。
 >
 > 示例回复为“本机已完成，示例甲用第一个账号，示例乙用第二个账号。自制，含 AI 生成内容。” 多账号时先展示本机账号列表，按明确指认绑定，禁止根据扫码顺序猜测。
 
@@ -35,7 +35,7 @@ sh "$SKILL_DIR/scripts/install" --onboard
 
 1. 用 `./idolcut members find 姓名` 核实身份和主色，缺人时按[更新名册](roster.md#更新名册)补查一次。按[成员与点色](roster.md#成员与点色)精确匹配用户指定的色名或打开色卡点选。用 `./idolcut use 成员ID` 切换。用 `./idolcut account list` 列出 UID，按明确对应关系执行 `./idolcut account bind 成员ID UID`，用 [成员设置](roster.md#成员设置) 按 ID 回读每位成员的模式、完整色序和账号，最后核对任务成员。未绑定可以先剪，不能投稿。
 
-2. 将用户确认的默认值写入项目 `biliup.json`，保留无关设置。只支持公开投稿。发现旧配置启用「仅自己可见」时，按[投稿说明](publishing.md)保留原设置并停止投稿。自制为 `copyright=1` 且 `source` 留空，转载为 `copyright=2` 并填写真实来源。`statement` 为 `含AI生成内容` 或 `无需标注`。未确认的版权或声明保留待填，不根据示例推断。不同稿件来源或声明有变化时按实际核对。固定娱乐区，`tid=137` 且 `human_type2=1002`，账号及合集在实际投稿任务时回读，用户无需填 ID。
+2. 将用户确认的选项写入项目 `biliup.json`，保留无关设置。`copyright` 按实际填写“自制”或“转载”，自制时 `source` 留空，转载须填写真实来源。`statement` 按实际填写“含AI生成内容”或“无需标注”。未确认的版权或声明保留待填。分区、类别、可见性和必带标签由 [Rust 投稿模块](../templates/project/live/src/posting.rs) 处理，不向模板或工作配置添加固定参数。旧配置存在冲突或启用「仅自己可见」时，按[投稿说明](publishing.md)保留原设置并停止投稿。账号及合集在实际投稿任务时回读。
 3. 执行 `./idolcut submit --check-config` 和 `./idolcut setup` 核对保存结果，不输出凭据。汇总已就绪、待补项和未在线验证项。文件存在只能确认已保存，凭据有效性在用户实际授权的任务里验证。没有任务时到此结束，有剪辑任务则按原范围继续。以后仅补确实缺失、失效或变动的事项，不重复整套配置。默认逐条复核。用户指定模式时执行 `./idolcut settings 姓名或ID serial` 或 `direct`，回读模式与成员身份。
 
 ## 1. 检查和初始化
@@ -99,7 +99,9 @@ sh "$SKILL_DIR/scripts/install" --build
 sh "$SKILL_DIR/scripts/install" --media --online
 ```
 
-长期资源放在 `.tools/`。`--media` 检查 FFmpeg、ffprobe、本机模型和已校验的原生库，构建独立的 Rust 识别工具。按 [SenseVoice 官方说明](https://k2-fsa.github.io/sherpa/onnx/sense-voice/pretrained.html)取得配套量化模型和词表，按[校验实现](../scripts/model.rs)核验压缩包 SHA-256，仅取两个普通文件，分别校验模型与词表。复用和转录前也核验文件，异常时停止，不自动覆盖。检查通过后用第一场转录验证模型。基础布局和编码由技能内的 Rust 渲染器与 FFmpeg 完成。推荐 Astra 6.3 按素材创作[独立的成员画面和封面](../templates/project/README.md#成员创意)，不预设成员风格。
+长期资源放在 `.tools/`。`--media` 检查 FFmpeg、ffprobe、本机模型和已校验的原生库，构建独立的 Rust 识别工具。按 [SenseVoice 官方说明](https://k2-fsa.github.io/sherpa/onnx/sense-voice/pretrained.html)取得配套量化模型和词表，按[校验实现](../scripts/model.rs)核验压缩包及提取的模型与词表。复用和转录前也核验文件，异常时停止，不自动覆盖。检查通过后用第一场转录验证模型。基础布局和编码由技能内的 Rust 渲染器与 FFmpeg 完成。按素材创作[独立的成员画面和封面](../templates/project/README.md#成员创意)，不预设成员风格。
+
+升级[混合理解](viewing.md#直播与电台混合理解)时，已有本地模型与库可离线运行 `sh "$SKILL_DIR/scripts/install" --media`。新版识别程序把同一批 PCM 同时用于转录和声音测量。已有同源完整转录从 `watch` 复用，缺声音记录时单独扫描。理解模式按观看任务保存，成员制作和发布设置不参与选择。副本、采样和声音参数分别由 [watchmedia](../templates/project/live/src/watchmedia.rs)、[watch](../templates/project/live/src/watch.rs)、[acoustic](../scripts/speech/src/acoustic.rs) 与 [watchaudio](../templates/project/live/src/watchaudio.rs) 管理。
 
 ## 3. 准备投稿和合集工具
 

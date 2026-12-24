@@ -391,10 +391,17 @@ pub fn verify_package(
         ),
         "制作依据、目录、视频或封面已变化，保留现场，请重新制作并复核"
     );
+    hashes(&evidence)
+}
+pub fn hashes(evidence: &Value) -> Result<Value> {
     let mut hashes = json!({});
-    for item in evidence.as_array().unwrap() {
-        hashes[item[0].as_str().unwrap()] = item[2].clone();
+    for item in evidence.as_array().context("缺少文件凭据")? {
+        hashes[item[0].as_str().context("缺少文件名")?] = item[2].clone();
     }
+    ensure!(
+        hashes["视频.mp4"].is_string() && hashes["封面.jpg"].is_string(),
+        "缺少成片或封面摘要"
+    );
     Ok(hashes)
 }
 // Captured in the private staging directory after codec validation and BEFORE rename.
@@ -405,6 +412,7 @@ pub fn complete_render(
     p: &cut::Progress,
     staging: &Path,
     stamp: &str,
+    pending_scope: Option<&str>,
 ) -> Result<()> {
     let evidence = package_evidence(staging)?;
     let tx = db.unchecked_transaction()?;
@@ -414,6 +422,15 @@ pub fn complete_render(
     )?;
     ensure!(db.execute("INSERT INTO output_receipts SELECT version,member_id,live_id,?4,?5 FROM cut_progress WHERE member_id=?1 AND live_id=?2 AND phase='rendering' AND version=?3",
       params![member,id.to_string(),p.version(),p.target(),evidence])?==1,"渲染版本已变化");
+    if let Some(scope) = pending_scope {
+        // The marker belongs to this exact direct render, never to a serial
+        // render of the same candidate, nor to a skipped keyword match.
+        let mut next: Value = serde_json::from_str(scope)?;
+        next["awaiting_review"] = json!(p.version());
+        ensure!(tx.execute("UPDATE direct_scopes SET scope=?1 WHERE member_id=?2 AND live_id=?3 AND scope=?4
+            AND batch IN (SELECT batch FROM batch_jobs WHERE member_id=?2 AND live_id=?3 AND closed=0)",
+            params![next.to_string(),member,id.to_string(),scope])?==1,"直发授权范围已变，不能记录待复审版本");
+    }
     tx.commit()?;
     Ok(())
 }

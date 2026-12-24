@@ -400,7 +400,7 @@ pub enum Day {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug)]
 pub struct Request<'a> {
-    pub day: Day,
+    pub day: Option<Day>,
     pub member: Option<&'a str>,
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -417,8 +417,8 @@ verus! {
         else if raw@=="yesterday"@ || raw@=="昨天"@{Some(Day::Yesterday)}
         else if let Some((y,m,d))=super::calendar::date(data){Some(Day::Exact(y,m,d))}else{None}
     }
-    pub open spec fn date(s:Seq<Token>,x:Args)->Option<Day>{
-        match x.date{None=>Some(Day::Yesterday),Some(i)=>civil(s[i as int].raw,s[i as int].bytes@)}
+    pub open spec fn date(s:Seq<Token>,x:Args)->Option<Option<Day>>{
+        match x.date{None=>Some(None),Some(i)=>match civil(s[i as int].raw,s[i as int].bytes@){Some(d)=>Some(Some(d)),None=>None}}
     }
     pub open spec fn valid(s:Seq<Token>)->bool{
         let a=parse(s,s.len());
@@ -476,8 +476,8 @@ verus! {
 pub fn request<'a>(s: &[Token<'a>]) -> Result<Request<'a>, Failure> {
     if let Some(x) = options(s) {
         let day = match x.date {
-            Some(i) => civil_day(s[i].raw, s[i].bytes),
-            None => Some(Day::Yesterday),
+            Some(i) => civil_day(s[i].raw, s[i].bytes).map(Some),
+            None => Some(None),
         };
         if let Some(day) = day {
             let mut member = None;

@@ -173,7 +173,7 @@ verus! {
         k=="topic"@ || k=="chapters"@ || k=="beats"@ || k=="marks"@
     }
     pub open spec fn allowed(k:Seq<char>,study:bool)->bool{
-        ordinary(k) || (study && (k=="creative_name"@ || k=="study_layout"@))
+        ordinary(k) || (study && (k=="creative_name"@ || k=="study_layout"@ || k=="reactions"@))
     }
 }
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
@@ -192,7 +192,7 @@ pub fn story(keys: Option<&[&str]>, study: bool) -> bool {
             || k == "chapters"
             || k == "beats"
             || k == "marks"
-            || (study && (k == "creative_name" || k == "study_layout")))
+            || (study && (k == "creative_name" || k == "study_layout" || k == "reactions")))
         {
             #[cfg(verus_keep_ghost)]
             proof! {assert(!allowed(keys.unwrap()[i as int]@,study));}
@@ -231,7 +231,7 @@ pub fn trial(
 #[cfg(verus_keep_ghost)]
 verus! {
     fn trial_is_local(a:&[&str],i:usize) requires i<a.len(),
-        a[i as int]@=="study_layout"@ || a[i as int]@=="creative_name"@ {
+        a[i as int]@=="study_layout"@ || a[i as int]@=="creative_name"@ || a[i as int]@=="reactions"@ {
         let replace=story(Some(a),false);
         assert(!ordinary(a[i as int]@));
         assert(!allowed(a[i as int]@,false));

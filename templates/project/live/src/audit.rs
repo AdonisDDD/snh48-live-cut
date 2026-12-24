@@ -1737,10 +1737,7 @@ pub fn zone(db: &Connection, root: &Path, id: &str, words: &[&str]) -> Result<()
         owner = p["uid"].as_str();
         (saved["config"].clone(), p["aid"].as_str())
     } else {
-        (
-            serde_json::from_slice(&fs::read(safe(root, "biliup.json")?)?)?,
-            None,
-        )
+        (posting::config(root)?, None)
     };
     let owner = owner.context("请明确指定 --uid")?;
     let s = Session::open(owner)?;

@@ -8,12 +8,11 @@ use reqwest::{Body, RequestBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::ffi::OsStr;
-use std::path::Path;
 
 use crate::client::StatelessClient;
 use crate::error::Kind::{Custom, RateLimit};
 use crate::uploader::bilibili::{BiliBili, Video};
-use crate::uploader::line::upos::{Upos, UposPart};
+use crate::uploader::line::upos::Upos;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
@@ -24,9 +23,8 @@ const PRE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// 单条线路测速的硬上限。
 ///
 /// 共用的 HTTP 客户端只设了连接超时，没有请求超时；一条半开连接或极慢的线路会让
-/// `send()` 永远不返回，AUTO 选线是顺序进行的，于是整个上传初始化（包括边录边传
-/// 的启动）都会卡死在这里。探测体只有约 0.1 MB，正常几百毫秒就能返回，超过上限
-/// 的线路本来也不值得选。
+/// `send()` 永远不返回，AUTO 选线是顺序进行的，于是整个上传初始化都会卡死在这里。
+/// 探测体只有约 0.1 MB，正常几百毫秒就能返回，超过上限的线路本来也不值得选。
 const PROBE_LINE_TIMEOUT: Duration = Duration::from_secs(15);
 /// 服务端没有给出 POST 探测体大小时的默认值（MB），对齐 B 站网页端与 Python 版。
 const DEFAULT_PROBE_POST_MB: f64 = 0.1;
@@ -50,7 +48,6 @@ pub trait UploadObserver: Send + Sync {
 }
 
 pub struct Parcel {
-    // line: &'a Line,
     line: Bucket,
     video_file: VideoFile,
 }
@@ -76,18 +73,6 @@ impl Parcel {
             .await
     }
 
-    /// Override the server-recommended UPOS chunk size.
-    ///
-    /// `None` keeps the value returned by `preupload`.
-    pub fn with_chunk_size(mut self, chunk_size: Option<usize>) -> Self {
-        if let Some(chunk_size) = chunk_size
-            && let Bucket::Upos(bucket) = &mut self.line
-        {
-            bucket.chunk_size = chunk_size;
-        }
-        self
-    }
-
     pub async fn upload_with_observer<F, S, B>(
         self,
         client: StatelessClient,
@@ -102,7 +87,6 @@ impl Parcel {
     {
         let mut video = match self.line {
             Bucket::Upos(bucket) => {
-                // let bucket: crate::uploader::upos::Bucket = self.pre_upload(client).await?;
                 let chunk_size = bucket.chunk_size;
                 let upos = Upos::from(client, bucket).await?;
                 let mut parts = Vec::new();
@@ -255,138 +239,6 @@ pub struct Line {
     cost: u128,
 }
 
-pub struct StreamParcel {
-    line: Bucket,
-    file_name: String,
-    total_size: u64,
-}
-
-pub struct UploadedStream {
-    upos: Upos,
-    file_name: String,
-    declared_size: u64,
-    parts: Vec<UposPart>,
-    uploaded_size: u64,
-}
-
-impl UploadedStream {
-    pub fn declared_size(&self) -> u64 {
-        self.declared_size
-    }
-
-    pub fn uploaded_size(&self) -> u64 {
-        self.uploaded_size
-    }
-
-    pub fn parts_len(&self) -> usize {
-        self.parts.len()
-    }
-
-    pub async fn complete(self) -> Result<Video> {
-        let video = self
-            .upos
-            .get_ret_video_info(&self.parts, Path::new(&self.file_name))
-            .await?;
-        Ok(with_stream_video_title(video, &self.file_name))
-    }
-}
-
-impl StreamParcel {
-    pub fn chunk_size(&self) -> usize {
-        match &self.line {
-            Bucket::Upos(bucket) => bucket.chunk_size,
-        }
-    }
-
-    pub fn total_size(&self) -> u64 {
-        self.total_size
-    }
-
-    pub fn file_name(&self) -> &str {
-        &self.file_name
-    }
-
-    pub async fn upload_stream<S, B>(
-        self,
-        client: StatelessClient,
-        limit: usize,
-        stream: S,
-    ) -> Result<Video>
-    where
-        S: Stream<Item = Result<(B, usize)>>,
-        B: Into<Body> + Clone,
-    {
-        self.upload_parts(client, limit, stream)
-            .await?
-            .complete()
-            .await
-    }
-
-    pub async fn upload_parts<S, B>(
-        self,
-        client: StatelessClient,
-        limit: usize,
-        stream: S,
-    ) -> Result<UploadedStream>
-    where
-        S: Stream<Item = Result<(B, usize)>>,
-        B: Into<Body> + Clone,
-    {
-        self.upload_parts_with_observer(client, limit, stream, None)
-            .await
-    }
-
-    pub async fn upload_parts_with_observer<S, B>(
-        self,
-        client: StatelessClient,
-        limit: usize,
-        stream: S,
-        observer: Option<&dyn UploadObserver>,
-    ) -> Result<UploadedStream>
-    where
-        S: Stream<Item = Result<(B, usize)>>,
-        B: Into<Body> + Clone,
-    {
-        match self.line {
-            Bucket::Upos(bucket) => {
-                let upos = Upos::from(client, bucket).await?;
-                let mut parts = Vec::new();
-                let mut uploaded_size = 0u64;
-                {
-                    let uploaded = upos
-                        .upload_stream_with_observer(stream, self.total_size, limit, observer)
-                        .await?;
-                    tokio::pin!(uploaded);
-                    while let Some((part, size)) = uploaded.try_next().await? {
-                        parts.push(part);
-                        uploaded_size += size as u64;
-                    }
-                }
-                Ok(UploadedStream {
-                    upos,
-                    file_name: self.file_name,
-                    declared_size: self.total_size,
-                    parts,
-                    uploaded_size,
-                })
-            }
-        }
-    }
-}
-
-fn with_stream_video_title(mut video: Video, file_name: &str) -> Video {
-    if video.title.is_none()
-        && let Some(stem) = Path::new(file_name).file_stem().and_then(OsStr::to_str)
-    {
-        video.title = Some(if stem.chars().count() >= 80 {
-            Video::truncate_title(stem, 80)
-        } else {
-            stem.to_string()
-        });
-    }
-    video
-}
-
 impl Line {
     /// The CDN identifier selected for preupload. Never expose the full probe query.
     pub fn upcdn(&self) -> Option<&str> {
@@ -470,22 +322,6 @@ impl Line {
         Ok(Parcel {
             line: bucket,
             video_file,
-        })
-    }
-
-    /// 边录边传：在还没有完整文件时，按预声明大小申请 UPOS 上传。
-    pub async fn pre_upload_stream(
-        &self,
-        bili: &BiliBili,
-        file_name: impl Into<String>,
-        total_size: u64,
-    ) -> Result<StreamParcel> {
-        let file_name = file_name.into();
-        let bucket = self.request_bucket(bili, &file_name, total_size).await?;
-        Ok(StreamParcel {
-            line: bucket,
-            file_name,
-            total_size,
         })
     }
 }

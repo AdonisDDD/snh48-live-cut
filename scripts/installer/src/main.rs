@@ -159,6 +159,7 @@ struct Options {
     onboard: bool,
     media: bool,
     palette: bool,
+    roster: bool,
     bili: bool,
     archive: Option<PathBuf>,
     merged: Vec<String>,
@@ -188,6 +189,8 @@ fn main() -> Result<()> {
         "inspect_rollback"
     } else if data["conflicts"].is_array() {
         "merge_local_changes"
+    } else if result.is_ok() && data["roster"].is_string() {
+        "members_init"
     } else if result.is_ok() {
         "setup"
     } else {
@@ -213,6 +216,7 @@ fn run() -> Result<()> {
             "--bili" => opt.bili = true,
             "--media" => opt.media = true,
             "--palette" => opt.palette = true,
+            "--roster" => opt.roster = true,
             "--bili-archive" => {
                 opt.bili = true;
                 opt.archive = Some(args.next().context("需要本机工具包路径")?.into())
@@ -222,7 +226,7 @@ fn run() -> Result<()> {
                 .push(args.next().context("需要已合并的相对路径")?),
             "--help" => {
                 println!(
-                    "sh scripts/install [--build | --upgrade | --onboard | --media | --palette | --bili | --bili-archive 路径] [--merged 文件] [--online]，或单独 --files-only / --protect-git"
+                    "sh scripts/install [--build | --upgrade | --onboard | --media | --palette | --bili | --bili-archive 路径] [--merged 文件] [--online]，或单独 --files-only / --protect-git / --roster"
                 );
                 return Ok(());
             }
@@ -230,9 +234,9 @@ fn run() -> Result<()> {
         }
     }
     ensure!(
-        !(opt.protect || opt.files)
+        !(opt.protect || opt.files || opt.roster)
             || env::args().len() == 2 + usize::from(opt.online) + usize::from(structured()),
-        "--files-only 与 --protect-git 只能单独使用"
+        "--files-only、--protect-git 和 --roster 不能与其他安装任务混用"
     );
     ensure!(
         opt.merged.is_empty() || opt.build || opt.onboard,
@@ -254,6 +258,10 @@ fn run() -> Result<()> {
     protect()?;
     if opt.protect {
         return Ok(());
+    }
+    if opt.roster {
+        ensure!(!safe(".tmp/rollback")?.try_exists()?, "请先处理安装中断");
+        return tools::roster_only(&skill, opt.online);
     }
     let development = root.join(".agents/skills/snh48-live-cut") == skill
         && root.join("live/src/download.rs").is_file();

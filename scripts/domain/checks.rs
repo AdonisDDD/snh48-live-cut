@@ -393,7 +393,8 @@ verus! {
         let beat = Some((500_000_000i64,3u8));
         let before = motion_at(&line,0,499_000_000,full,beat);
         let peak = motion_at(&line,0,680_000_000,full,beat);
-        let after = motion_at(&line,0,950_000_000,full,beat);
+        let falling = motion_at(&line,0,950_000_000,full,beat);
+        let after = motion_at(&line,0,1_400_000_000,full,beat);
         let small = motion_at(&line,0,540_000_000,short,beat);
         let last = motion_at(&line,0,599_000_000,short,beat);
         let brief = motion_at(&line,0,0,Some((0,300_000_000)),beat);
@@ -402,11 +403,12 @@ verus! {
         assert(peak.phase == 1000);
         assert(right(2_000_000_000,short) == 600_000_000);
         assert(beat_clock(40_000_000,100_000_000) == 180) by(compute);
-        assert(beat_clock(99_000_000,100_000_000) == 445) by(compute);
+        assert(beat_clock(99_000_000,100_000_000) == 180) by(compute);
         assert(small.phase == pulse(beat_clock(40_000_000,100_000_000)));
         assert(last.phase == pulse(beat_clock(99_000_000,100_000_000)));
         assert(small.phase == 1000);
-        assert(last.phase < 30);
+        assert(last.phase == 1000);
+        assert(500 < falling.phase < 1000 && after.phase==0);
         let wide = placement(peak,100,50,200,80);
         let narrow = placement(peak,100,50,111,80);
         let low = placement(peak,100,50,200,51);

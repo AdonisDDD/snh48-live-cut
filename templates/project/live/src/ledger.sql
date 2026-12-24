@@ -79,6 +79,9 @@ CREATE TABLE IF NOT EXISTS review_origins(
  task TEXT PRIMARY KEY, batch TEXT NOT NULL, revision INTEGER NOT NULL, position INTEGER NOT NULL,
  clip_id TEXT NOT NULL, signature TEXT NOT NULL, version TEXT, study INTEGER NOT NULL,
  video_digest TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS review_directions(
+ task TEXT PRIMARY KEY REFERENCES review_origins(task), rules TEXT NOT NULL,
+ board TEXT NOT NULL CHECK(json_valid(board)), notes TEXT CHECK(notes IS NULL OR json_valid(notes)));
 -- The initial seal and accepted JSON remain immutable. A later, authorized
 -- season addition starts as an intent until the public episode is visible.
 CREATE TABLE IF NOT EXISTS edit_bindings(

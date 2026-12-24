@@ -234,7 +234,6 @@ pub(super) fn checked_source(
 }
 
 pub fn analyze(root: &Path, db: &Connection, m: &Member, id: i64) -> Result<()> {
-    use domain::source::{self, Transcript};
     let live = domain::graph::integer(id);
     reply::put(json!({"live_id":live,"next":"check_source"}));
     let job = ledger::Job {
@@ -244,6 +243,16 @@ pub fn analyze(root: &Path, db: &Connection, m: &Member, id: i64) -> Result<()> 
         live: &live,
     };
     let original = watch::original(job)?;
+    analyze_source(job, &original)
+}
+pub(super) fn analyze_source(job: ledger::Job, original: &watch::Original) -> Result<()> {
+    use domain::source::{self, Transcript};
+    let ledger::Job {
+        root,
+        db,
+        member,
+        live,
+    } = job;
     let v = json!({"digest":original.media.digest,"path":original.media.path,"radio":original.kind=="电台","date":original.date});
     reply::put(json!({"next":"check_model_or_resume"}));
     use rusqlite::OptionalExtension;
@@ -252,7 +261,7 @@ pub fn analyze(root: &Path, db: &Connection, m: &Member, id: i64) -> Result<()> 
     model::verify(&ledger::safe(root, ".tools/models")?)?;
     let [(_, weights), (_, vocab)] = model::WEIGHTS;
     let fingerprint = json!([
-        m.id,
+        member,
         live,
         v["digest"],
         v["radio"],
@@ -293,7 +302,7 @@ pub fn analyze(root: &Path, db: &Connection, m: &Member, id: i64) -> Result<()> 
             return Ok(());
         }
     }
-    let rel = format!(".tmp/{}-{id}-{}.jsonl", m.id, Uuid::new_v4().simple());
+    let rel = format!(".tmp/{member}-{live}-{}.jsonl", Uuid::new_v4().simple());
     let out = ledger::safe(root, &rel)?;
     let checkpoint = ledger::safe(root, format!(".tmp/asr-{key}"))?;
     fs::create_dir_all(&checkpoint)?;
@@ -335,6 +344,9 @@ pub fn analyze(root: &Path, db: &Connection, m: &Member, id: i64) -> Result<()> 
     let count = text.lines().count();
     let tx = db.unchecked_transaction()?;
     let digest = integrity::hash(text.as_bytes());
+    if let Some(meter) = receipt.get("acoustic") {
+        watchaudio::store(&tx, &original.media, meter)?;
+    }
     watch::own(
         ledger::Job { db: &tx, ..job },
         &key,
@@ -372,13 +384,17 @@ pub fn analyze(root: &Path, db: &Connection, m: &Member, id: i64) -> Result<()> 
             )?;
             Ok(data)
         },
-        |tx| Ok(tx.commit()?),
+        |tx| {
+            ledger::publish_directory(root, &tmp, &out)?;
+            ensure!(
+                ledger::digest(&out)? == digest,
+                "转录发布后内容变化，保留现场"
+            );
+            fs::File::open(&out)?.sync_all()?;
+            fs::File::open(out.parent().context("缺少转录目录")?)?.sync_all()?;
+            Ok(tx.commit()?)
+        },
     )?;
-    ledger::publish_directory(root, &tmp, &out)?;
-    ensure!(
-        ledger::digest(&out)? == digest,
-        "转录发布后内容变化，保留现场"
-    );
     println!("{data}");
     reply::put(data);
     // Only retire this worker's verified checkpoint entries, never foreign files.
@@ -509,8 +525,15 @@ pub(super) fn render_plan(
     plan["source"] = src;
     plan["target"] = json!(dir);
     plan["ordinal"] = json!(no);
+    let pending_scope = run
+        .filter(|_| {
+            !keyword_check
+                .as_ref()
+                .is_some_and(|c| c.action == domain::Keyword::Skip)
+        })
+        .map(|r| r.scope.as_str());
     let result = render::run(root, &plan, |staging| {
-        ledger::complete_render(db, m.id, id, &progress, staging, &stamp)
+        ledger::complete_render(db, m.id, id, &progress, staging, &stamp, pending_scope)
     });
     if result.is_ok() {
         ledger::produced(
@@ -528,7 +551,7 @@ pub(super) fn render_plan(
     if result.is_ok() {
         cut::get(db, m.id, id)?.context("进度异常")?.show();
         reply::put(
-            json!({"live_id":id.to_string(),"folder":dir,"decoded":true,"next":"inspect_and_seal"}),
+            json!({"live_id":id.to_string(),"folder":dir,"decoded":true,"next":"review_creative"}),
         );
         reply::put(json!({"clip_id":identity,"version":progress.version(),"phase":"review"}));
     }
@@ -551,6 +574,7 @@ pub fn workflow(
     let requested = !flags.is_empty();
     let renewed = flags.get(1).is_some_and(|f| f == "--reauthorize");
     let resume = flags.get(2).map(String::as_str);
+    let mut creative = flags.get(4).map(String::as_str);
     let mode = profile::mode(db, m.id)?;
 
     reply::put(json!({"mode":mode,"next":"queue","receipts":[],"keyword_skips":[]}));
@@ -601,13 +625,18 @@ pub fn workflow(
     };
     let (_, repair) = plan::work_window(job, start, plan["clips"].as_array().unwrap())?;
     ensure!(!direct || !repair, "退稿返修需单独复核");
-    let legacy_resume = resumed.is_some() && plan["clips"][start - 1].get("watch").is_none();
+    let locked_resume = resumed.is_some() && creative.is_none();
+    // Only the sealed item may use its historical review format. Never
+    // advance into another unreviewed item under an old authorization.
+    let legacy_resume = locked_resume
+        && (plan["clips"][start - 1].get("watch").is_none()
+            || plan["clips"][start - 1].get("storyboard").is_none());
     let scope = if direct {
         let remaining = &plan["clips"].as_array().unwrap()[start - 1..];
         let unsealed = if legacy_resume {
             &remaining[0..0]
         } else {
-            &remaining[usize::from(resumed.is_some())..]
+            &remaining[usize::from(locked_resume)..]
         };
         watch::require(job, unsealed)?;
         watch::distinct(job, unsealed)?;
@@ -632,6 +661,12 @@ pub fn workflow(
             root,
             src["path"].as_str().context("缺少原片")?,
         )?)?;
+        plan::check_art(
+            &probe,
+            &visual,
+            unsealed,
+            start + usize::from(locked_resume),
+        )?;
         let mut inputs = vec![String::new(); total];
         let mut topics = vec![Value::Null; total];
         let mut checks = vec![];
@@ -644,7 +679,10 @@ pub fn workflow(
             .skip(start - 1)
         {
             let cast = guests::load(root, m, std::slice::from_ref(clip), i + 1)?;
-            inputs[i] = if let Some(p) = resumed.as_ref().filter(|p| p.ordinal == i + 1) {
+            inputs[i] = if let Some(p) = resumed
+                .as_ref()
+                .filter(|p| locked_resume && p.ordinal == i + 1)
+            {
                 // The *whole* stored scope used one build. Only reuse its
                 // format after reproducing the pending item's sealed digest.
                 approved_visual(job, p.version(), &mut visual, &cast, clip, None)?.0
@@ -730,23 +768,43 @@ pub fn workflow(
                 "SELECT 1 FROM submission_attempts WHERE version=? AND result!='no_post'",
                 [p.version()],
             )?;
-            let retry = if p.phase == "submitting" {
-                posting::validate_retry(db, root, m.id, &live, p.version())?
+            if creative.is_some() {
+                let any_seal = ledger::exists(
+                    db,
+                    "SELECT 1 FROM review_seals WHERE version=?",
+                    [p.version()],
+                )?;
+                ensure!(
+                    domain::director::pending_review(
+                        old["awaiting_review"].as_str(),
+                        p.version(),
+                        &p.phase,
+                        previous.is_some() && same && !renewed,
+                        any_seal,
+                        attempt,
+                        posted
+                    ),
+                    "仅本场直发新生成且未锁定的版本可提交创作复审"
+                );
             } else {
-                false
-            };
-            ensure!(
-                domain::delivery::resume_direct(
-                    direct,
-                    sealed,
-                    resume == Some(p.version()) && input == live,
-                    previous.is_some() && same,
-                    renewed,
-                    domain::delivery::resumable(&p.phase, attempt, posted, retry),
-                    posted
-                ),
-                "直发范围、版本或尝试不符"
-            );
+                let retry = if p.phase == "submitting" {
+                    posting::validate_retry(db, root, m.id, &live, p.version())?
+                } else {
+                    false
+                };
+                ensure!(
+                    domain::delivery::resume_direct(
+                        direct,
+                        sealed,
+                        resume == Some(p.version()) && input == live,
+                        previous.is_some() && same,
+                        renewed,
+                        domain::delivery::resumable(&p.phase, attempt, posted, retry),
+                        posted
+                    ),
+                    "直发范围、版本或尝试不符"
+                );
+            }
             previous.context("缺少原场授权范围")?
         } else {
             let session = account::Session::open(&owner)?;
@@ -865,7 +923,18 @@ pub fn workflow(
             continue;
         }
         if !reuse {
-            posting::seal(db, root, m.id, &live, p.version(), target, scope.as_ref())?;
+            reply::put(
+                json!({"next":"review_creative","completed":false,"target":target,
+                "version":p.version(),"folder":p.target(),"direct_pending":direct}),
+            );
+            println!(
+                "请先查看成片并完成创作复审，当前版本 {} 尚未锁定或投稿",
+                p.version()
+            );
+            return Ok(());
+        }
+        if let Some(path) = creative.take() {
+            posting::seal(job, p.version(), target, scope.as_ref(), path)?;
         }
         let Some(ref run) = scope else { return Ok(()) };
         cut::submit(root, db, m.id, id, &p, true, Some(run))?;

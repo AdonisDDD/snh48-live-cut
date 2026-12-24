@@ -184,11 +184,21 @@ fn current(root: &Path, db: &Connection, m: &profile::Member, state: &Value) -> 
                 verify(root, state["folder"].as_str().unwrap(), row).is_ok(),
                 source == visual["digest"],
                 state["plan_hash"] == integrity::hash(&serde_json::to_vec(&plan)?),
-                row["stamp"] == pipeline::stamp(&visual, &cast, clip)?,
+                row["stamp"] == pipeline::stamp(&visual, &cast, clip)?
+                    && row["storyboard"] == clip["storyboard"]
+                    && row["parts"] == clip["parts"],
                 row["keywords"] == topics
             ),
             "第 {n} 条成片、方案或制作依据已变化，请重新导出"
         );
+        if row["reviewed"] == true {
+            preview::accept_review(
+                state["folder"].as_str().context("缺少目录")?,
+                clip,
+                &ledger::hashes(&row["files"])?,
+                &row["creative_review"],
+            )?;
+        }
     }
     Ok(())
 }
@@ -242,7 +252,7 @@ pub fn status(
             reply::put(state);
             Ok(())
         }
-        ("review", [n]) => {
+        ("review", [n, path]) => {
             validation?;
             let no = n.parse::<usize>()?;
             let row = state["items"]
@@ -252,10 +262,13 @@ pub fn status(
                 .find(|r| r["ordinal"] == no && r["status"] == "done")
                 .context("没有对应成片")?;
             verify(root, folder, row)?;
+            let review = preview::read_review(root, path)?;
+            preview::accept_review(folder, row, &ledger::hashes(&row["files"])?, &review)?;
+            row["creative_review"] = review;
             row["reviewed"] = json!(true);
             report(root, db, &mut state)
         }
-        _ => bail!("export status 目录 或 export review 目录 序号"),
+        _ => bail!("export status 目录 或 export review 目录 序号 复审.json"),
     }
 }
 pub(super) fn check_supplement(
@@ -348,11 +361,12 @@ pub fn run(
     for clip in clips {
         pipeline::title(&visual, clip)?;
     }
-    render::preflight(
+    let data = render::preflight(
         &ledger::safe(root, src["path"].as_str().unwrap())?,
         radio,
         clips,
     )?;
+    plan::check_art(&data, &visual, clips, first)?;
     let base = integrity::hash(&serde_json::to_vec(&json!([visual, plan, args]))?);
     let existing:Option<String>=db.query_row(
         "SELECT state FROM local_tasks WHERE member_id=? AND live_id=? AND json_extract(state,'$.base')=?
@@ -394,9 +408,14 @@ pub fn run(
         let folder = format!("Export/{}/{id}-{}", m.id, Uuid::new_v4());
         let items=clips.iter().enumerate().map(|(i,c)|{
             let n=first+i;
-            json!({"ordinal":n,"dir":format!("{n:02}-{}",c["title"].as_str().unwrap()),"watch":c["watch"],"headline":c["art"]["headline"],"cover_at":c["cover_at"],"parts":c["parts"],"status":"waiting","reviewed":false})
+            json!({"ordinal":n,"dir":format!("{n:02}-{}",c["title"].as_str().unwrap()),"watch":c["watch"],"headline":c["art"]["headline"],"cover_at":c["cover_at"],"parts":c["parts"],"storyboard":c["storyboard"],"status":"waiting","reviewed":false})
         }).collect::<Vec<_>>();
-        let state = json!({"folder":folder,"base":base,"plan_hash":integrity::hash(&serde_json::to_vec(&plan)?),"revision":revision,"live_id":live,"items":items,"plan":file,"scope":args});
+        // One original determines orientation. Per-clip artwork can differ.
+        let guide = render::features(&data, &visual, clips.first().context("缺少选段")?)?
+            .0
+            .guide();
+        let state = json!({"folder":folder,"base":base,"plan_hash":integrity::hash(&serde_json::to_vec(&plan)?),"revision":revision,"live_id":live,"items":items,"plan":file,"scope":args,
+            "guide":{"format":guide["format"],"focus":guide["focus"]}});
         db.execute(
             "INSERT INTO local_tasks VALUES(?,?,?,?,?)",
             params![folder, m.id, live, revision, state.to_string()],
@@ -422,11 +441,13 @@ pub fn run(
         };
         if old != row["keywords"] {
             row["reviewed"] = json!(false);
+            row["creative_review"] = Value::Null;
         }
         let Some((stamp, cast)) = resolved else {
             row["status"] = json!("pending");
             row["issue"] = issue;
             row["reviewed"] = json!(false);
+            row["creative_review"] = Value::Null;
             save(db, &state)?;
             continue;
         };
@@ -443,6 +464,7 @@ pub fn run(
                 let r = &mut state["items"][i];
                 r["files"] = ledger::files(staging)?;
                 r["quality"] = preview::quality(staging)?;
+                r["creative_review"] = Value::Null;
                 r["stamp"] = json!(stamp);
                 r["reviewed"] = json!(false);
                 r["status"] = json!("staged");

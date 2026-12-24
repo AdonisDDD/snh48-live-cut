@@ -2,6 +2,74 @@ use super::*;
 use ledger::{Batch, Job, exists, safe};
 use rusqlite::{Connection, params};
 
+// Selection is independent of account, mode, artwork files and publication.
+// Read the same creative and preference fields as pipeline::visual.
+fn design_meta(job: Job, radio: bool) -> Result<Value> {
+    let path = safe(job.root, "data/designs.sqlite3")?;
+    let creative = if path.try_exists()? {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        designs::active(&db, job.member, if radio { "radio" } else { "live" })?
+    } else {
+        None
+    };
+    Ok(
+        json!({"radio":radio,"creative":creative,"design":profile::design(job.db,job.member,radio)?}),
+    )
+}
+
+pub(super) fn capabilities(job: Job, clips: &[Value]) -> Result<Vec<Value>> {
+    let read = domain::viewing::original(job.member, job.live);
+    let (path, kind): (String, String) =
+        job.db.query_one(read.sql, ticket::params(read.args), |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    let radio = domain::viewing::radio(&kind).context("原片类型不明")?;
+    let meta = design_meta(job, radio)?;
+    let data = if radio {
+        Value::Null
+    } else {
+        render::probe(&safe(job.root, path)?)?
+    };
+    clips
+        .iter()
+        .enumerate()
+        .map(|(i, clip)| {
+            let mut guide = render::features(&data, &meta, clip)?.0.guide();
+            guide["ordinal"] = json!(i + 1);
+            Ok(guide)
+        })
+        .collect()
+}
+
+pub fn authoring(job: Job, clips: &[Value]) -> Value {
+    let guide = domain::story::art_guide();
+    let mut out = json!({
+        "drawing":{"width":guide.width, "height":guide.height, "label_chars":guide.label_chars},
+        "beat_levels":{"light":guide.light, "medium":guide.medium, "strong":guide.strong}
+    });
+    // Historical plans may have no media. Never block inspection or infer a
+    // portrait layout from a missing probe. Production always resolves anew.
+    match capabilities(job, clips) {
+        Ok(list) => out["clips"] = Value::Array(list),
+        Err(e) => out["unavailable"] = json!(format!("{e:#}")),
+    }
+    out
+}
+
+pub(super) fn check_art(data: &Value, meta: &Value, clips: &[Value], first: usize) -> Result<()> {
+    for (i, clip) in clips.iter().enumerate() {
+        let ordinal = first + i;
+        let (spec, rate) = render::features(data, meta, clip)?;
+        if let Err(e) = spec.check(clip, rate) {
+            reply::put(
+                json!({"ordinal":ordinal,"art_requirements":spec.guide(),"next":"prepare_production"}),
+            );
+            return Err(e.context(format!("第 {ordinal} 条画面标注")));
+        }
+    }
+    Ok(())
+}
+
 pub struct Revision {
     pub path: String,
     pub ordinal: usize,
@@ -386,7 +454,14 @@ fn update(job: Job, plan: &mut Value, amend: bool) -> Result<Revision> {
         for clip in &clips[work.clone()] {
             pipeline::cover_title(&prefix, clip)?;
         }
-        render::preflight(&safe(root, path)?, kind == "电台", &clips[work.clone()])?;
+        let radio = domain::viewing::radio(&kind).context("原片类型不明")?;
+        let data = render::preflight(&safe(root, path)?, radio, &clips[work.clone()])?;
+        check_art(
+            &data,
+            &design_meta(job, radio)?,
+            &clips[work.clone()],
+            ordinal,
+        )?;
     }
     if job.current()?.is_none() {
         ensure!(

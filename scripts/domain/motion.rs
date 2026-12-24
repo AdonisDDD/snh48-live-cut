@@ -76,33 +76,36 @@ pub fn accent_peak(level: u8) -> u32 {
 }
 
 // U38. Negative time means the emphasis has not been spoken yet.
-// Normalize the visible portion of a short beat to the same 450 ms curve.
+// The clock is a coordinate on pulse, not wall time. Use the remaining
+// visible dialogue, bounded by the cut. Never squeeze a release into it.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
-    0 <= r <= 450,
+    r == beat_clock(elapsed as int,window as int), 0 <= r <= 450,
     elapsed <= 0 || window <= 0 ==> r == 0,
-    0 < window <= 450000000 && elapsed >= window ==> r == 450,
-    0 < elapsed < window <= 450000000 ==> r == elapsed * 450 / (window as int),
-    0 < elapsed < 450000000 && window >= 450000000 ==> r == elapsed * 450 / 450000000,
-    window >= 450000000 && elapsed >= 450000000 ==> r == 450))]
+    0 < window <= 450000000 && elapsed*5 >= window*2 ==> r == 180,
+    window > 450000000 && elapsed >= 900000000 ==> r == 450))]
 pub fn beat_ms(elapsed: i64, window: i64) -> i64 {
     if elapsed <= 0 || window <= 0 {
         return 0;
     }
-    let span = if window > 450_000_000 {
-        450_000_000
-    } else {
-        window
-    };
-    if elapsed >= span {
-        return 450;
+    if window > 450_000_000 {
+        return if elapsed <= 180_000_000 {
+            elapsed / 1_000_000
+        } else if elapsed >= 900_000_000 {
+            450
+        } else {
+            180 + (elapsed - 180_000_000) * 270 / 720_000_000
+        };
+    }
+    if elapsed as i128 * 5 >= window as i128 * 2 {
+        return 180;
     }
     #[cfg(verus_keep_ghost)]
     proof! {
         vstd::arithmetic::div_mod::lemma_div_is_ordered((elapsed * 450) as int,
-            (span * 450) as int, span as int);
-        vstd::arithmetic::div_mod::lemma_div_multiples_vanish(450, span as int);
+            (window * 180) as int, window as int);
+        vstd::arithmetic::div_mod::lemma_div_multiples_vanish(180, window as int);
     }
-    elapsed * 450 / span
+    elapsed * 450 / window
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
@@ -293,9 +296,37 @@ verus! {
         if part.is_some() && part.unwrap().1 < end { part.unwrap().1 as int } else { end }
     }
     pub open spec fn beat_clock(elapsed: int, window: int) -> int {
-        let span = if window <= 450000000 { window } else { 450000000int };
-        if elapsed <= 0 || span <= 0 { 0 } else if elapsed >= span { 450 }
-        else { elapsed * 450 / span }
+        if elapsed <= 0 || window <= 0 { 0 }
+        else if window <= 450000000 {
+            if elapsed*5 >= window*2 {180} else {elapsed*450/window}
+        } else if elapsed <= 180000000 {elapsed/1000000}
+        else if elapsed >= 900000000 {450}
+        else {180+(elapsed-180000000)*270/720000000}
+    }
+    proof fn release_order(a:int,b:int,w:int)
+        requires 180000000 <= a <= b, w>450000000
+        ensures pulse(beat_clock(a,w))>=pulse(beat_clock(b,w)),
+            b<900000000 ==> pulse(beat_clock(b,w))>=pulse(b/1000000)
+    {
+        pulse_order(beat_clock(a,w),beat_clock(b,w));
+        if b<900000000 {pulse_order(beat_clock(b,w),b/1000000);}
+    }
+    proof fn brief_hold(a:int,b:int,w:int)
+        requires 0<=a<=b<w, 0<w<=450000000
+        ensures pulse(beat_clock(a,w))<=pulse(beat_clock(b,w)),
+            5*b>=2*w ==> pulse(beat_clock(b,w))==1000
+    {
+        if 5*a<2*w {
+            vstd::arithmetic::div_mod::lemma_div_is_ordered(a*450,180*w,w);
+            vstd::arithmetic::div_mod::lemma_div_multiples_vanish(180,w);
+            vstd::arithmetic::div_mod::lemma_div_is_ordered(0,a*450,w);
+            vstd::arithmetic::div_mod::lemma_div_is_ordered(a*450,b*450,w);
+        }
+        if 5*b<2*w {
+            vstd::arithmetic::div_mod::lemma_div_is_ordered(b*450,180*w,w);
+            vstd::arithmetic::div_mod::lemma_div_multiples_vanish(180,w);
+        }
+        pulse_order(beat_clock(a,w),beat_clock(b,w));
     }
     pub open spec fn capacity(radius: int, space: int) -> int {
         let cap = space * 1000 / (if radius > 0 { radius } else { 1int });

@@ -61,26 +61,18 @@ pub(crate) fn revise_marks(clip: &mut Value, row: usize, old: &str) -> Result<()
 // kerning, fallback fonts, full-width punctuation and speaker indentation).
 // This tree never reaches resvg::render. The output text is left untouched.
 impl Visible {
-    pub(super) fn probe_row(
-        self,
-        line: &str,
-        base: usize,
-        label: &str,
-        cx: u32,
-        y: f32,
-        size: u32,
-    ) -> Result<String> {
+    pub(super) fn probe_row(self, line: &str, base: usize) -> Result<Option<String>> {
         let (lo, hi) = self.range;
         let Some((a, b)) = domain::mark_in_row(base, line.len(), lo, hi) else {
-            return Ok(String::new());
+            return Ok(None);
         };
         let word = line.get(a..b).context("重点词跨越字符边界")?;
-        Ok(format!(
-            r#"<text x="{cx}" y="{y}" font-size="{size}" font-weight="700" stroke="none" text-anchor="middle">{label}{}<tspan text-decoration="underline">{}</tspan>{}</text>"#,
+        Ok(Some(format!(
+            r#"{}<tspan text-decoration="underline">{}</tspan>{}"#,
             escape(&line[..a]),
             escape(word),
             escape(&line[b..])
-        ))
+        )))
     }
 
     pub(super) fn paint(

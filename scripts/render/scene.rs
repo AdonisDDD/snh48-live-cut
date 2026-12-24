@@ -1,5 +1,5 @@
 use super::marks::{self, Mark, Visible};
-use crate::domain::{Motion, STILL};
+use crate::domain::{Motion, STILL, art};
 use anyhow::{Context, Result, bail, ensure};
 use resvg::{
     tiny_skia::{Pixmap, Transform},
@@ -260,7 +260,10 @@ fn measure(opt: &usvg::Options<'_>, source: &Value, name: &str) -> Result<String
         };
         let mut painter = Painter::new(&c, opt, &vec![])?;
         for (f, at) in samples.frames {
-            let image = painter.frame(f, 0, at)?;
+            // portrait-v1 stores fixed geometry samples. Keep its phase
+            // coordinates independent of subsequent production timing.
+            let reference = crate::domain::motion::bounce((at - 400_000_000) / 1_000_000);
+            let image = painter.paint(f, 0, at, Some(reference))?;
             layers.push(json!([f, crate::integrity::hash(image)]));
         }
     }
@@ -307,10 +310,24 @@ pub(super) fn verify_portrait(
     Ok(Some(check))
 }
 
-pub(super) fn design(c: &Canvas<'_>) -> Result<Scene> {
-    let requested = &c.clip["art"]["creative_name"];
-    let named = if requested.is_null() {
-        c.meta["creative"]["name"].as_str()
+pub(crate) struct Features<'a> {
+    pub format: art::Format,
+    pub name: Option<&'a str>,
+    pub chapters: art::Chapters,
+    pub expressions: art::Expressions,
+}
+
+// The guide, preflight and painter must resolve overrides in the same order.
+pub(super) fn features<'a>(
+    meta: &'a Value,
+    clip: &'a Value,
+    radio: bool,
+    wide: bool,
+) -> Result<Features<'a>> {
+    let requested = &clip["art"]["creative_name"];
+    let format = art::format(radio, wide);
+    let explicit = if requested.is_null() {
+        None
     } else {
         Some(
             requested
@@ -319,23 +336,50 @@ pub(super) fn design(c: &Canvas<'_>) -> Result<Scene> {
                 .context("请指定已登记的创意名称")?,
         )
     };
-    let panels = !c.clip["art"]["chapters"].is_null();
-    let capable = named.is_some_and(|name| illustrated(c.meta, name));
-    let needs_panels = c.video.is_some() && !c.wide && capable;
+    let named = art::scene_name(format, explicit, meta["creative"]["name"].as_str());
+    let capable = named.is_some_and(|name| illustrated(meta, name));
+    let expressions = named
+        .filter(|_| format == art::Format::Radio)
+        .map(|name| crate::scene_expressions(&meta["design"], name))
+        .unwrap_or_default();
+    ensure!(
+        art::registry(expressions),
+        "角色部件登记须有唯一名称、通道和效果说明"
+    );
+    Ok(Features {
+        format,
+        name: named,
+        chapters: art::chapters(radio, wide, capable),
+        expressions,
+    })
+}
+
+pub(super) fn panels(clip: &Value, mode: art::Chapters) -> Result<()> {
+    let panels = !clip["art"]["chapters"].is_null();
+    let needs_panels = matches!(mode, art::Chapters::Illustrated);
     ensure!(
         !needs_panels || panels,
         "本模板需要题图，请由 Codex 按内容补齐 art.chapters"
     );
     ensure!(
-        !panels || needs_panels || c.video.is_none() && capable,
+        !panels || !matches!(mode, art::Chapters::Off),
         "当前画面没有注册章节题图区，不能忽略已提供的题图"
     );
-    if needs_panels && let Some(panels) = c.clip["art"]["chapters"].as_array() {
+    if needs_panels && let Some(panels) = clip["art"]["chapters"].as_array() {
         ensure!(
             panels.iter().all(|p| p["svg"].is_string()),
             "竖屏直播每章必须有独立题图"
         );
     }
+    Ok(())
+}
+
+pub(super) fn design(c: &Canvas<'_>) -> Result<Scene> {
+    let requested = &c.clip["art"]["creative_name"];
+    let spec = features(c.meta, c.clip, c.video.is_none(), c.wide)?;
+    panels(c.clip, spec.chapters)?;
+    let needs_panels = matches!(spec.chapters, art::Chapters::Illustrated);
+    let named = spec.name;
     if let Some(name) = named {
         let resolved = crate::scenes::design(c, Some(name));
         ensure!(
@@ -418,6 +462,8 @@ fn caption(
     let accent = escape(accent);
     let color = escape(&area.color);
     let rows: Vec<_> = text.split('\n').collect();
+    let first = rows.iter().position(|line| !line.trim().is_empty());
+    let last = rows.iter().rposition(|line| !line.trim().is_empty());
     let mut size = area
         .size
         .min((area.height as f32 / (rows.len() as f32 * 1.26)) as u32);
@@ -441,21 +487,33 @@ fn caption(
             } else {
                 escape(line)
             };
-            let label = speaker
-                .filter(|_| i == 0)
-                .map(|name| format!(r#"<tspan fill="{accent}">{}　</tspan>"#, escape(name)))
-                .unwrap_or_default();
-            if let Some((band, _)) = mark {
-                probe.push_str(&band.probe_row(line, offset - i, &label, cx, y, size)?);
-            }
-            offset += line.len() + 1;
+            let (name, open, close) =
+                crate::domain::editing::dialogue_edges(speaker, first == Some(i), last == Some(i));
+            let label = if name.is_empty() {
+                name
+            } else {
+                format!(r#"<tspan fill="{accent}">{}</tspan>"#, escape(&name))
+            };
             let opacity = effect.alpha as f32 / 1000.;
             let spaces = if active.is_none() && mark.is_none() && speaker.is_none() {
                 r#" xml:space="preserve""#
             } else {
                 ""
             };
-            body.push_str(&format!(r#"<text{spaces} x="{cx}" y="{y}" font-size="{size}" fill="{color}" fill-opacity="{opacity}" stroke="none" font-weight="700" text-anchor="middle">{label}{content}</text>"#));
+            // Both edges affect centering. Measure the mark in exactly the
+            // same text layout, without counting either edge as spoken text.
+            let row = |inner: &str| {
+                format!(
+                    r#"<text{spaces} x="{cx}" y="{y}" font-size="{size}" fill="{color}" fill-opacity="{opacity}" stroke="none" font-weight="700" text-anchor="middle">{label}{open}{inner}{close}</text>"#
+                )
+            };
+            body.push_str(&row(&content));
+            if let Some((band, _)) = mark
+                && let Some(measure) = band.probe_row(line, offset - i)?
+            {
+                probe.push_str(&row(&measure));
+            }
+            offset += line.len() + 1;
         }
         let svg = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" font-family="{}">{body}</svg>"#,
@@ -838,6 +896,15 @@ impl<'a> Painter<'a> {
         })
     }
     pub fn frame(&mut self, frame: usize, part: usize, at: i64) -> Result<&[u8]> {
+        self.paint(frame, part, at, None)
+    }
+    fn paint(
+        &mut self,
+        frame: usize,
+        part: usize,
+        at: i64,
+        reference: Option<u32>,
+    ) -> Result<&[u8]> {
         let c = self.canvas;
         let lines = c.clip["lines"].as_array().map_or(&[][..], Vec::as_slice);
         let lookup = self.intervals.partition_point(|(_, end)| *end <= at);
@@ -866,7 +933,7 @@ impl<'a> Painter<'a> {
         let accent = foreground(accent);
         let accent = accent.as_str();
         let steps = index.map_or(&[][..], |i| self.cues[i].steps.as_slice());
-        let effect = index.map_or(STILL, |i| {
+        let mut effect = index.map_or(STILL, |i| {
             crate::domain::motion_at(
                 &self.intervals,
                 i,
@@ -878,6 +945,9 @@ impl<'a> Painter<'a> {
                 self.beats[i],
             )
         });
+        if let Some(phase) = reference {
+            effect.phase = phase;
+        }
         let band = index.and_then(|i| marks::visible(&self.marks[i], at, effect.alpha));
         let motion = self
             .scene

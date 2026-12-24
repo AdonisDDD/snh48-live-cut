@@ -4,12 +4,13 @@
 use vstd::prelude::*;
 
 // Cargo tracks option_env! in every consumer, even for backdated ZIP entries.
-pub const VERSION: &str = "1.0.3";
+pub const VERSION: &str = "1.0.4";
 const _: Option<&str> = option_env!("IDOLCUT_SOURCES");
 
 mod policy;
 pub use policy::*;
 pub mod alignment;
+pub mod art;
 // The replace binary imports this exact module. Other Cargo workspaces
 // do not need the uploader's Clap or Serde derives.
 #[cfg(verus_keep_ghost)]
@@ -31,6 +32,7 @@ pub mod cookies;
 pub mod cues;
 pub mod delivery;
 pub mod dialogue;
+pub mod director;
 pub mod directory;
 pub mod editing;
 pub mod edition;
@@ -277,6 +279,46 @@ pub fn removable(
         false
     } else {
         job.finished && settled && unchanged && owned
+    }
+}
+
+// The installer seeds user choices only. Never write a category to a new project.
+#[cfg(not(verus_keep_ghost))]
+pub const INITIAL_POST_CONFIG: &[u8] = br#"{
+  "statement": "",
+  "copyright": null,
+  "source": "",
+  "dynamic": "",
+  "no_reprint": false,
+  "close_reply": false,
+  "close_danmu": false
+}
+"#;
+
+// Older project files can assert the fixed destination, but cannot change it.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r.is_some() == ((zone.is_none() || zone == Some(137i64))
+        && (human.is_none() || human == Some(1002i64))),
+    r.is_some() ==> r.unwrap() == (137i64, 1002i64)))]
+pub fn submission_zone(zone: Option<i64>, human: Option<i64>) -> Option<(i64, i64)> {
+    if matches!(zone, None | Some(137)) && matches!(human, None | Some(1002)) {
+        Some((137, 1002))
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (r == Some(1i64)) == (choice@ == "自制"@),
+    (r == Some(2i64)) == (choice@ == "转载"@),
+    r.is_some() == (choice@ == "自制"@ || choice@ == "转载"@)))]
+pub fn copyright_choice(choice: &str) -> Option<i64> {
+    if choice == "自制" {
+        Some(1)
+    } else if choice == "转载" {
+        Some(2)
+    } else {
+        None
     }
 }
 
@@ -965,10 +1007,6 @@ pub fn replay_presence(complete: bool, video: usize, radio: usize) -> Option<(bo
     } else {
         None
     }
-}
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (day>=first && day<=last), first>last ==> !r))]
-pub fn in_dates(day: i32, first: i32, last: i32) -> bool {
-    first <= day && day <= last
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures

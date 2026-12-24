@@ -131,11 +131,11 @@ fn templates(skill: &Path) -> Result<Files> {
     ] {
         add(name, &format!("templates/project/{name}"))?;
     }
-    add("biliup.json", "references/example.json")?;
     add("LICENSE.snh48-live-cut", "LICENSE")?;
     add("uploader/LICENSE", "scripts/uploader/LICENSE")?;
     add("uploader/ORIGIN.md", "scripts/uploader/ORIGIN.md")?;
     add("uploader/build.sh", "templates/project/uploader/build.sh")?;
+    files.insert("biliup.json".into(), domain::INITIAL_POST_CONFIG.to_vec());
     Ok(files)
 }
 fn mode(name: &str) -> u32 {

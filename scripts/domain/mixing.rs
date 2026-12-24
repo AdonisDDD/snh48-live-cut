@@ -182,7 +182,7 @@ verus! {
 }
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
     r==(exists |j:int| 0<=j<a.len() && #[trigger] a[j]@==k@)))]
-fn contains(a: &[&str], k: &str) -> bool {
+pub(super) fn contains(a: &[&str], k: &str) -> bool {
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost,verus_spec(invariant i<=a.len(),
         forall |j:int| 0<=j<i ==> #[trigger] a[j]@!=k@,decreases a.len()-i))]

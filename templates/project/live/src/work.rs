@@ -377,7 +377,8 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
                 && (flags.is_empty()
                     || flags == ["--publish-all"]
                     || flags == ["--publish-all", "--reauthorize"]
-                    || matches!(flags,[a,b,_] if a=="--publish-all" && b=="--resume-version")) =>
+                    || matches!(flags,[a,b,_] if a=="--publish-all" && b=="--resume-version")
+                    || matches!(flags,[a,b,_,c,_] if a=="--publish-all" && b=="--resume-version" && c=="--review")) =>
         {
             return pipeline::workflow(root, &db, &m, path, target, flags);
         }

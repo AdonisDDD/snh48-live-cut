@@ -11,6 +11,35 @@ use vstd::prelude::*;
 
 pub type Text<'a> = Node<'a, &'a str>;
 type Span = (i64, i64);
+
+// Report the drawing coordinates and the choices the editor must distinguish.
+// These are returned outside the clip so they cannot change a saved signature.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub struct ArtGuide {
+    pub width: u32,
+    pub height: u32,
+    pub label_chars: usize,
+    pub light: u8,
+    pub medium: u8,
+    pub strong: u8,
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(g=>ensures
+    g.width==600, g.height==300, g.label_chars==14,
+    g.light==1, g.medium==2, g.strong==3,
+    motion::accent_peak_spec(g.light) < motion::accent_peak_spec(g.medium)
+        < motion::accent_peak_spec(g.strong)))]
+pub fn art_guide() -> ArtGuide {
+    ArtGuide {
+        width: 600,
+        height: 300,
+        label_chars: 14,
+        light: 1,
+        medium: 2,
+        strong: 3,
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub struct Layer<'a> {
     pub start: i64,
@@ -227,15 +256,8 @@ verus! {
     }
     pub open spec fn reactions<'a>(x:Text<'a>)->Seq<Text<'a>>{items(x)}
 }
-#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==if nested.is_some(){nested}else{fallback}))]
-pub fn source<'a, T>(nested: Option<&'a T>, fallback: Option<&'a T>) -> Option<&'a T> {
-    match nested {
-        Some(t) => Some(t),
-        None => fallback,
-    }
-}
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==event(*x)))]
-fn expression<'a>(x: &Text<'a>) -> mixing::Reaction<'a> {
+pub(super) fn expression<'a>(x: &Text<'a>) -> mixing::Reaction<'a> {
     let a = nanos(x.slot(0).number())?;
     let b = nanos(x.slot(1).number())?;
     Some((a as u64, b as u64, text(x.slot(2))?))
@@ -493,7 +515,7 @@ verus! {
 #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==short(label@)))]
 pub fn heading(label: &str) -> bool {
     let a: Vec<char> = label.chars().collect();
-    if a.len() > 14 {
+    if a.len() > art_guide().label_chars {
         return false;
     }
     let mut i = 0usize;

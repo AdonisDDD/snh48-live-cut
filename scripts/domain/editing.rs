@@ -387,6 +387,33 @@ verus! {
     }
 }
 
+// Decorate only the outside of a wrapped cue. Neither the name nor the
+// punctuation is part of the byte ranges used for timing and word marks.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r.0@ == (if speaker.is_some() && first {
+        "【"@ + speaker.unwrap()@ + "】："@
+    } else { Seq::empty() }),
+    r.1@ == (if speaker.is_some() && first { "【"@ } else { ""@ }),
+    r.2@ == (if speaker.is_some() && last { "】"@ } else { ""@ })))]
+pub fn dialogue_edges(
+    speaker: Option<&str>,
+    first: bool,
+    last: bool,
+) -> (String, &'static str, &'static str) {
+    let mut label = String::new();
+    let Some(name) = speaker else {
+        return (label, "", "");
+    };
+    let open = if first { "【" } else { "" };
+    let close = if last { "】" } else { "" };
+    if first {
+        label.push_str(open);
+        label.push_str(name);
+        label.push_str("】：");
+    }
+    (label, open, close)
+}
+
 // Only one complete range in the laid-out text can color this row.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
     r.is_some() <==> (base <= lo < hi <= base + len),

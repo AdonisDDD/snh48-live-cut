@@ -125,6 +125,16 @@ verus! {
 #[cfg_attr(verus_keep_ghost,verus_spec(v=>ensures
     v.is_some()==valid(*p,r), v.is_some() ==> v.unwrap()==seen(*p,r,a,b)))]
 pub fn visible(p: &Part, r: Rate, a: i64, b: i64) -> Option<bool> {
+    Some(first_visible(p, r, a, b)?.is_some())
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(v=>ensures
+    v.is_some()==valid(*p,r), v.is_some() ==> v.unwrap().is_some()==seen(*p,r,a,b),
+    v.is_some() && v.unwrap().is_some() ==> {
+        let i=v.unwrap().unwrap() as int;
+        &&& i<p.frames && a<=at(*p,r,i)<b
+        &&& forall|j:int|0<=j<i ==> #[trigger] at(*p,r,j)<a
+    }))]
+pub fn first_visible(p: &Part, r: Rate, a: i64, b: i64) -> Option<Option<usize>> {
     if p.frames == 0 {
         return None;
     }
@@ -160,7 +170,7 @@ pub fn visible(p: &Part, r: Rate, a: i64, b: i64) -> Option<bool> {
         }
     }
     if lo == p.frames {
-        return Some(false);
+        return Some(None);
     }
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -173,7 +183,11 @@ pub fn visible(p: &Part, r: Rate, a: i64, b: i64) -> Option<bool> {
         }
     }
     let t = super::frame_time(p.start_ns, p.end_ns, lo, p.frames, r.0, r.1)?;
-    Some(super::subtitle(a, b, t))
+    Some(if super::subtitle(a, b, t) {
+        Some(lo)
+    } else {
+        None
+    })
 }
 #[cfg(verus_keep_ghost)]
 verus! {

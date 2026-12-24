@@ -25,6 +25,7 @@ pub fn start(args: &[String]) {
                     | "queue"
                     | "analyze"
                     | "watch"
+                    | "watch-profile"
                     | "render"
                     | "export"
                     | "cut"

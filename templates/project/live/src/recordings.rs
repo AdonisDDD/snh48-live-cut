@@ -13,7 +13,7 @@ pub fn open(root: &Path) -> Result<Connection> {
     )
 }
 
-pub fn remember(db: &Connection, row: &Live, name: &str, file: &str) -> Result<()> {
+pub fn remember(db: &Connection, row: &Live, name: &str, file: &str) -> Result<String> {
     ensure!(
         row.uid.is_some_and(|v| v > 0) && row.id > 0,
         "缺少有效的成员或直播 ID"
@@ -42,6 +42,18 @@ pub fn remember(db: &Connection, row: &Live, name: &str, file: &str) -> Result<(
         );
     }
     let live = row.id.to_string();
+    // A list refresh must not rename an in-flight download, even when
+    // upstream labels or the day's ordinal have changed since it began.
+    if watch::download_pending(&tx, &live)? == Some(true) {
+        let pinned: String = tx.query_one(
+            "SELECT filename FROM recordings WHERE member_id=? AND live_id=?",
+            params![row.uid, live],
+            |r| r.get(0),
+        )?;
+        component(&pinned)?;
+        tx.commit()?;
+        return Ok(pinned);
+    }
     let date = row.start.to_rfc3339();
     let write = domain::source::recording(row, &live, &date, name, file);
     let changed = tx.execute(write.sql, ticket::params(write.args))?;
@@ -51,7 +63,7 @@ pub fn remember(db: &Connection, row: &Live, name: &str, file: &str) -> Result<(
         row.id
     );
     tx.commit()?;
-    Ok(())
+    Ok(file.to_owned())
 }
 
 pub fn needs_download(db: &Connection, uid: i64, id: i64) -> Result<bool> {

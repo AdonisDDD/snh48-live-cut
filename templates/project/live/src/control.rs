@@ -29,7 +29,7 @@ impl domain::Next {
             Recover => "recover",
             Revise => "revise_and_review",
             Review => "review_locked_version",
-            Seal => "inspect_and_seal",
+            Seal => "review_creative",
             Cleanup => "preview_cleanup",
             Source => "check_source",
             Render => "render_next",
@@ -167,13 +167,16 @@ pub fn route(root: &Path, args: &[String]) -> Result<bool> {
                 p.phase,p.ordinal,p.total,c.clip_id,CASE WHEN p.phase!='ready' THEN p.version END AS version,
                 p.bvid,v.folder,s.uid AS sealed_uid,s.sealed,a.attempt,a.result AS attempt_result,
                 a.uid AS original_uid,m.uid AS bound_uid,coalesce(e.epoch,0) AS binding_epoch,
-                json_extract(s.snapshot,'$.binding_epoch') AS sealed_epoch,json_extract(s.snapshot,'$.workflow') AS workflow
+                json_extract(s.snapshot,'$.binding_epoch') AS sealed_epoch,json_extract(s.snapshot,'$.workflow') AS workflow,
+                CASE WHEN s.version IS NULL AND p.phase='review' AND json_extract(d.scope,'$.awaiting_review')=p.version
+                    THEN json_extract(d.scope,'$.target') END AS direct_review_target
                 FROM batch_jobs b JOIN recordings r USING(member_id,live_id)
                 LEFT JOIN cut_progress p USING(member_id,live_id)
                 LEFT JOIN candidates c ON c.batch=b.batch AND c.member_id=b.member_id AND c.live_id=b.live_id
                     AND c.position=coalesce(p.ordinal,1)
                 LEFT JOIN render_versions v ON v.version=p.version AND v.clip_id=c.clip_id AND p.phase!='ready'
                 LEFT JOIN review_seals s ON s.version=v.version
+                LEFT JOIN direct_scopes d ON d.batch=b.batch AND d.member_id=b.member_id AND d.live_id=b.live_id
                 LEFT JOIN submission_attempts a ON a.version=v.version AND a.result!='no_post'
                 LEFT JOIN member_accounts m ON m.member_id=b.member_id
                 LEFT JOIN binding_epochs e ON e.member_id=b.member_id
@@ -293,7 +296,8 @@ pub fn route(root: &Path, args: &[String]) -> Result<bool> {
                     lines.push(json!({"clip_id":id,"line":i+1,"line_id":plan::line_id(id,line)?,"text":line[2]}));
                 }
             }
-            reply::put(json!({"path":path,"batch":b.id,"revision":b.revision,"lines":lines}));
+            reply::put(json!({"path":path,"batch":b.id,"revision":b.revision,"lines":lines,
+                "authoring":plan::authoring(job,data["clips"].as_array().context("方案异常")?)}));
         }
         ["plan", "show", live] => {
             let member = member()?;
@@ -426,14 +430,15 @@ pub fn route(root: &Path, args: &[String]) -> Result<bool> {
                 "清理存在未结错误，请核对文件，保留处理记录"
             );
         }
-        ["cut", live, "seal", version] => {
+        ["cut", live, "seal", version, "--review", path] => {
             let owner = member()?;
             let target = audit::default_target(&db, owner)?;
-            posting::seal(&db, root, owner, live, version, &target, None)?
+            posting::seal(Job{db:&db,root,member:owner,live},version,&target,None,path)?
         }
-        ["cut", live, "seal", version, target] => {
-            posting::seal(&db, root, member()?, live, version, target, None)?
+        ["cut", live, "seal", version, target,"--review",path] => {
+            posting::seal(Job{db:&db,root,member:member()?,live},version,target,None,path)?
         }
+        ["cut", _, "seal", ..]=>bail!("请先复审成片，使用 cut 直播ID seal 版本 [去向] --review 复审.json"),
         ["rejected", action @ ("revise" | "abandon"), bv] => {
             let tx = db.unchecked_transaction()?;
             rejection::decide(&tx, root, member()?, bv, action)?;
@@ -454,7 +459,11 @@ pub fn route(root: &Path, args: &[String]) -> Result<bool> {
             println!("已按单投结束指定稿件的合集待办，未修改线上内容 {ids:?}");
         }
         ["season", "configure", target] => audit::configure(&db, root, member()?, target, None)?,
-        ["season", "cached"] => audit::cached(&db, member()?)?,
+        ["season", "cached"] => {
+            let host = profile::current(root)?;
+            audit::cached(&db, host.id)?;
+            reply::put(json!({"suggested_title":domain::season::suggested_title(&host.name)}));
+        }
         ["season", "fill", batch, target] => audit::fill(&db, root, member()?, batch, target)?,
         ["season", "list"] | ["season", "sections", _] => {
             let owner = account::binding(&db, member()?)?;
